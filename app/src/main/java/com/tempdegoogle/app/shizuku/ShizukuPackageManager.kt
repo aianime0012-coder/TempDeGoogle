@@ -116,7 +116,7 @@ class ShizukuPackageManager(private val context: Context) {
         refreshStatus()
     }
 
-    fun refreshStatus() {
+    fun refreshStatus(forceRebind: Boolean = false) {
         val alive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
         if (!alive) {
             shellService = null
@@ -138,6 +138,9 @@ class ShizukuPackageManager(private val context: Context) {
             return
         }
 
+        if (forceRebind) {
+            isBinding.set(false)
+        }
         _status.value = ShizukuStatus.BINDING
         if (isBinding.compareAndSet(false, true)) {
             runCatching { Shizuku.bindUserService(userServiceArgs, serviceConnection) }
@@ -149,8 +152,10 @@ class ShizukuPackageManager(private val context: Context) {
     }
 
     fun requestPermission(requestCode: Int = 1001) {
-        if (runCatching { Shizuku.pingBinder() }.getOrDefault(false)) {
-            Shizuku.requestPermission(requestCode)
+        runCatching {
+            if (Shizuku.pingBinder()) {
+                Shizuku.requestPermission(requestCode)
+            }
         }
     }
 
@@ -187,7 +192,7 @@ class ShizukuPackageManager(private val context: Context) {
             return@withContext false
         }
         val cmd = if (enable) {
-            "pm enable $packageName"
+            "pm enable --user $currentUserId $packageName"
         } else {
             "pm disable-user --user $currentUserId $packageName"
         }

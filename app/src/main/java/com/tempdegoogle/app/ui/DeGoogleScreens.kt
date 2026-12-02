@@ -1,5 +1,6 @@
 package com.tempdegoogle.app.ui
 
+import android.os.Build
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.Image
@@ -12,13 +13,11 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -27,6 +26,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.BrightnessAuto
+import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.ExpandLess
@@ -37,7 +37,6 @@ import androidx.compose.material.icons.filled.PrivacyTip
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Security
-import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material.icons.filled.WorkOutline
 import androidx.compose.material3.AlertDialog
@@ -91,7 +90,6 @@ import com.tempdegoogle.app.shizuku.DeGoogleTier
 import com.tempdegoogle.app.shizuku.GooglePackageCatalog
 import com.tempdegoogle.app.shizuku.InstalledGooglePackage
 import com.tempdegoogle.app.shizuku.ShizukuStatus
-import com.tempdegoogle.app.vpn.DeGoogleVpnService
 import com.tempdegoogle.app.vpn.VpnFirewallMode
 import com.tempdegoogle.app.vpn.VpnFirewallState
 import com.tempdegoogle.app.workprofile.WorkProfileStatus
@@ -100,7 +98,7 @@ import com.tempdegoogle.app.workprofile.WorkProfileStatus
 @Composable
 fun TempDeGoogleAppScreen(
     viewModel: DeGoogleViewModel,
-    onRequestVpnAndStart: () -> Unit,
+    onRequestVpnAndStart: () -> Boolean,
     onLaunchWorkProfileProvisioning: () -> Unit,
     onOpenAppSettings: (String) -> Unit
 ) {
@@ -123,6 +121,7 @@ fun TempDeGoogleAppScreen(
     val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
 
     var showStrictConfirm by remember { mutableStateOf(false) }
+    var strictConfirmAlsoStartsVpn by remember { mutableStateOf(false) }
     var showWipeConfirm by remember { mutableStateOf(false) }
 
     LaunchedEffect(bannerMessage) {
@@ -145,12 +144,20 @@ fun TempDeGoogleAppScreen(
             },
             confirmButton = {
                 Button(onClick = {
+                    val startVpn = strictConfirmAlsoStartsVpn
                     showStrictConfirm = false
+                    strictConfirmAlsoStartsVpn = false
+                    if (startVpn && !vpnState.isRunning) {
+                        onRequestVpnAndStart()
+                    }
                     viewModel.applySelectedPreset()
                 }) { Text("Freeze Anyway") }
             },
             dismissButton = {
-                TextButton(onClick = { showStrictConfirm = false }) { Text("Cancel") }
+                TextButton(onClick = {
+                    showStrictConfirm = false
+                    strictConfirmAlsoStartsVpn = false
+                }) { Text("Cancel") }
             }
         )
     }
@@ -222,8 +229,7 @@ fun TempDeGoogleAppScreen(
                             )
                         }
                         IconButton(onClick = {
-                            viewModel.refreshAll()
-                            if (selectedTab == 1) viewModel.scanTrackers()
+                            viewModel.refreshAll(rescanTrackers = (selectedTab == 0 || selectedTab == 1))
                         }) {
                             Icon(Icons.Default.Refresh, contentDescription = "Refresh")
                         }
@@ -286,12 +292,14 @@ fun TempDeGoogleAppScreen(
                 selectedPreset = selectedPreset,
                 isBusy = isBusy,
                 onActivateDeGoogle = {
-                    val vpnWillStart = !vpnState.isRunning
-                    if (vpnWillStart) onRequestVpnAndStart()
                     if (selectedPreset == DeGooglePreset.STRICT && shizukuStatus == ShizukuStatus.READY) {
+                        strictConfirmAlsoStartsVpn = true
                         showStrictConfirm = true
                     } else {
-                        viewModel.notifyActivateWithShizukuState(vpnWillStart)
+                        val vpnStarted = if (!vpnState.isRunning) onRequestVpnAndStart() else true
+                        if (vpnStarted) {
+                            viewModel.notifyActivateWithShizukuState(vpnStarted = true)
+                        }
                     }
                 },
                 onRestoreAll = {
@@ -309,7 +317,9 @@ fun TempDeGoogleAppScreen(
                 isBusy = isBusy,
                 onRescan = { viewModel.scanTrackers() },
                 onOpenAppSettings = onOpenAppSettings,
-                onFreezeApp = { pkg, name -> viewModel.freezePackageByName(pkg, name) }
+                onToggleFreezeApp = { pkg, name, currentlyEnabled ->
+                    viewModel.setPackageEnabledByName(pkg, name, enable = !currentlyEnabled)
+                }
             )
 
             2 -> ShizukuTab(
@@ -321,10 +331,11 @@ fun TempDeGoogleAppScreen(
                 isBusy = isBusy,
                 busyPackage = busyPackage,
                 onRequestPermission = { viewModel.requestShizukuPermission() },
-                onRetryStatus = { viewModel.refreshAll() },
+                onRetryStatus = { viewModel.refreshAll(forceRebindShizuku = true) },
                 onSelectPreset = { viewModel.selectPreset(it) },
                 onApplyPreset = {
                     if (selectedPreset == DeGooglePreset.STRICT) {
+                        strictConfirmAlsoStartsVpn = false
                         showStrictConfirm = true
                     } else {
                         viewModel.applySelectedPreset()
@@ -339,9 +350,10 @@ fun TempDeGoogleAppScreen(
                 vpnState = vpnState,
                 selectedMode = vpnMode,
                 firewalledPackages = firewalledPackages,
+                installedPackages = packages,
                 onSelectMode = { viewModel.selectVpnMode(it) },
                 onTogglePackage = { viewModel.toggleFirewalledPackage(it) },
-                onStart = onRequestVpnAndStart,
+                onStart = { onRequestVpnAndStart() },
                 onStop = { viewModel.stopVpnFirewall() }
             )
 
@@ -466,12 +478,12 @@ private fun DashboardTab(
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Button(
                                 onClick = onActivateDeGoogle,
-                                enabled = !isBusy,
+                                enabled = !isBusy && !isFullActive,
                                 modifier = Modifier.weight(1f)
                             ) { Text("Activate Mode") }
                             OutlinedButton(
                                 onClick = onRestoreAll,
-                                enabled = !isBusy,
+                                enabled = !isBusy && isPartialActive,
                                 modifier = Modifier.weight(1f)
                             ) { Text("Restore Normal") }
                         }
@@ -561,10 +573,10 @@ private fun TrackersTab(
     isBusy: Boolean,
     onRescan: () -> Unit,
     onOpenAppSettings: (String) -> Unit,
-    onFreezeApp: (String, String) -> Unit
+    onToggleFreezeApp: (String, String, Boolean) -> Unit
 ) {
     var query by remember { mutableStateOf("") }
-    var filterMode by remember { mutableIntStateOf(0) } // 0=All, 1=User Apps, 2=High/Critical
+    var filterMode by remember { mutableIntStateOf(0) }
     var expandedPkg by remember { mutableStateOf<String?>(null) }
 
     val filtered = remember(reports, query, filterMode) {
@@ -618,6 +630,13 @@ private fun TrackersTab(
                         onValueChange = { query = it },
                         placeholder = { Text("Search app, permission, or SDK (e.g. Location, Meta)") },
                         leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                        trailingIcon = {
+                            if (query.isNotEmpty()) {
+                                IconButton(onClick = { query = "" }) {
+                                    Icon(Icons.Default.Clear, contentDescription = "Clear search")
+                                }
+                            }
+                        },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -644,7 +663,17 @@ private fun TrackersTab(
             }
         }
 
-        if (filtered.isEmpty() && !isScanning) {
+        if (isScanning && filtered.isEmpty()) {
+            item {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        "Scanning installed apps for tracking permissions and embedded SDKs...",
+                        modifier = Modifier.padding(16.dp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        } else if (filtered.isEmpty()) {
             item {
                 Card(modifier = Modifier.fillMaxWidth()) {
                     Text(
@@ -737,11 +766,11 @@ private fun TrackersTab(
                                     modifier = Modifier.weight(1f)
                                 ) { Text("Revoke in Settings") }
                                 Button(
-                                    onClick = { onFreezeApp(report.packageName, report.appName) },
-                                    enabled = shizukuReady && !isBusy && report.isEnabled,
+                                    onClick = { onToggleFreezeApp(report.packageName, report.appName, report.isEnabled) },
+                                    enabled = shizukuReady && !isBusy,
                                     modifier = Modifier.weight(1f)
                                 ) {
-                                    Text(if (report.isEnabled) "Freeze App" else "Frozen")
+                                    Text(if (report.isEnabled) "Freeze App" else "Unfreeze")
                                 }
                             }
                         }
@@ -808,7 +837,19 @@ private fun ShizukuTab(
                             }
                         }
                         ShizukuStatus.BINDING -> {
-                            Text("Connecting to Shizuku shell service...", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.secondary)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    "Connecting to Shizuku shell service...",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.secondary,
+                                    modifier = Modifier.weight(1f).padding(end = 8.dp)
+                                )
+                                OutlinedButton(onClick = onRetryStatus) { Text("Retry") }
+                            }
                         }
                         ShizukuStatus.NOT_RUNNING -> {
                             Row(
@@ -882,6 +923,13 @@ private fun ShizukuTab(
                     onValueChange = { searchQuery = it },
                     placeholder = { Text("Filter Google packages...") },
                     leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                    trailingIcon = {
+                        if (searchQuery.isNotEmpty()) {
+                            IconButton(onClick = { searchQuery = "" }) {
+                                Icon(Icons.Default.Clear, contentDescription = "Clear search")
+                            }
+                        }
+                    },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -919,6 +967,17 @@ private fun ShizukuTab(
                 DeGoogleTier.USER_APPS -> MaterialTheme.colorScheme.secondary
                 DeGoogleTier.CORE_SERVICES -> MaterialTheme.colorScheme.tertiary
             }
+            val stateLabel = when {
+                !pkg.isEnabled && pkg.frozenByUs -> "FROZEN BY APP"
+                !pkg.isEnabled -> "DISABLED BY ROM"
+                else -> "ACTIVE"
+            }
+            val stateColor = when {
+                !pkg.isEnabled && pkg.frozenByUs -> MaterialTheme.colorScheme.primary
+                !pkg.isEnabled -> MaterialTheme.colorScheme.tertiary
+                else -> MaterialTheme.colorScheme.onSurfaceVariant
+            }
+
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                 modifier = Modifier.fillMaxWidth()
@@ -932,11 +991,8 @@ private fun ShizukuTab(
                 ) {
                     Column(Modifier.weight(1f).padding(end = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(pkg.spec.displayName, fontWeight = FontWeight.SemiBold)
-                            StatusPill(
-                                text = if (!pkg.isEnabled) "FROZEN" else "ACTIVE",
-                                color = if (!pkg.isEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                            Text(pkg.spec.displayName, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            StatusPill(text = stateLabel, color = stateColor)
                         }
                         Text(
                             pkg.spec.packageName,
@@ -963,12 +1019,20 @@ private fun FirewallTab(
     vpnState: VpnFirewallState,
     selectedMode: VpnFirewallMode,
     firewalledPackages: Set<String>,
+    installedPackages: List<InstalledGooglePackage>,
     onSelectMode: (VpnFirewallMode) -> Unit,
     onTogglePackage: (String) -> Unit,
     onStart: () -> Unit,
     onStop: () -> Unit
 ) {
+    val installedSet = remember(installedPackages) {
+        installedPackages.map { it.spec.packageName }.toSet()
+    }
     val modeChangedWhileRunning = vpnState.isRunning && vpnState.mode != selectedMode
+    val packagesChangedWhileRunning = vpnState.isRunning &&
+        vpnState.mode == VpnFirewallMode.APP_SINKHOLE &&
+        vpnState.activePackages != firewalledPackages
+    val needsRestart = modeChangedWhileRunning || packagesChangedWhileRunning
 
     LazyColumn(
         modifier = modifier,
@@ -981,9 +1045,23 @@ private fun FirewallTab(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("Local VPN Firewall (No Root)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Local VPN Firewall (No Root)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        StatusPill(
+                            text = if (vpnState.isRunning) "ACTIVE" else "INACTIVE",
+                            color = if (vpnState.isRunning) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     Text(
-                        "Blocks Google traffic locally on-device without root. Choose either per-app blocking or system-wide telemetry domain blocking:",
+                        if (vpnState.isRunning) {
+                            "Running ${vpnState.mode.displayName}. Tap Stop Firewall anytime to disconnect the local VPN."
+                        } else {
+                            "Blocks Google traffic locally on-device without root. Choose either per-app blocking or system-wide telemetry domain blocking:"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1013,10 +1091,10 @@ private fun FirewallTab(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
                             onClick = onStart,
-                            enabled = !vpnState.isRunning || modeChangedWhileRunning,
+                            enabled = !vpnState.isRunning || needsRestart,
                             modifier = Modifier.weight(1f)
                         ) {
-                            Text(if (modeChangedWhileRunning) "Restart Mode" else "Start Firewall")
+                            Text(if (needsRestart) "Restart Firewall" else "Start Firewall")
                         }
                         OutlinedButton(
                             onClick = onStop,
@@ -1058,8 +1136,8 @@ private fun FirewallTab(
                     fontWeight = FontWeight.SemiBold
                 )
             }
-            items(DeGoogleVpnService.DEFAULT_FIREWALLED_PACKAGES.toList(), key = { it }) { pkg ->
-                val spec = GooglePackageCatalog.packages.firstOrNull { it.packageName == pkg }
+            items(GooglePackageCatalog.packages, key = { it.packageName }) { spec ->
+                val isInstalled = spec.packageName in installedSet
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                     modifier = Modifier.fillMaxWidth()
@@ -1069,13 +1147,18 @@ private fun FirewallTab(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Column(Modifier.weight(1f).padding(end = 8.dp)) {
-                            Text(spec?.displayName ?: pkg, fontWeight = FontWeight.Medium)
-                            Text(pkg, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Column(Modifier.weight(1f).padding(end = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(spec.displayName, fontWeight = FontWeight.Medium)
+                                if (!isInstalled) {
+                                    StatusPill(text = "Not Installed", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                            Text(spec.packageName, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         Switch(
-                            checked = pkg in firewalledPackages,
-                            onCheckedChange = { onTogglePackage(pkg) }
+                            checked = spec.packageName in firewalledPackages,
+                            onCheckedChange = { onTogglePackage(spec.packageName) }
                         )
                     }
                 }
@@ -1095,6 +1178,8 @@ private fun WorkProfileTab(
     onToggleIsolation: (Boolean) -> Unit,
     onRequestWipe: () -> Unit
 ) {
+    val supportsIsolationRestriction = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+
     LazyColumn(
         modifier = modifier,
         contentPadding = PaddingValues(top = 8.dp, bottom = 24.dp),
@@ -1116,11 +1201,17 @@ private fun WorkProfileTab(
                     if (!status.isRunningInsideWorkProfile) {
                         Button(
                             onClick = onProvision,
-                            enabled = status.isProvisioningSupported,
+                            enabled = status.isProvisioningSupported && !status.hasSecondaryProfileOnDevice,
                             modifier = Modifier.fillMaxWidth()
                         ) { Text("Create De-Googled Work Profile") }
 
-                        if (status.hasSecondaryProfileOnDevice) {
+                        if (!status.isProvisioningSupported) {
+                            Text(
+                                "Managed Work Profiles are not supported on this device or ROM.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        } else if (status.hasSecondaryProfileOnDevice) {
                             Surface(
                                 color = MaterialTheme.colorScheme.secondaryContainer,
                                 shape = MaterialTheme.shapes.small,
@@ -1152,18 +1243,25 @@ private fun WorkProfileTab(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Text(
-                                "Block cross-profile sharing",
-                                style = MaterialTheme.typography.bodyMedium,
-                                modifier = Modifier.weight(1f).padding(end = 12.dp)
-                            )
+                            Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                                Text("Block cross-profile sharing", style = MaterialTheme.typography.bodyMedium)
+                                if (!supportsIsolationRestriction) {
+                                    Text(
+                                        "Requires Android 9+",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
                             Switch(
                                 checked = status.crossProfileIsolated,
+                                enabled = !isBusy && supportsIsolationRestriction,
                                 onCheckedChange = onToggleIsolation
                             )
                         }
                         Button(
                             onClick = onRequestWipe,
+                            enabled = !isBusy,
                             colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
                             modifier = Modifier.fillMaxWidth()
                         ) { Text("Wipe & Remove Work Profile") }

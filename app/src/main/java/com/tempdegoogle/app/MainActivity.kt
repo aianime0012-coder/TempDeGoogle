@@ -35,13 +35,18 @@ class MainActivity : ComponentActivity() {
     ) { result ->
         if (result.resultCode == RESULT_OK) {
             viewModel.startVpnFirewall()
+        } else {
+            viewModel.showBanner("VPN permission denied or blocked by another Always-On VPN.")
         }
     }
 
     private val workProfileLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
-    ) {
+    ) { result ->
         viewModel.refreshAll()
+        if (result.resultCode != RESULT_OK) {
+            viewModel.showBanner("Work Profile setup was cancelled or is unsupported on this ROM.")
+        }
     }
 
     private val notificationPermissionLauncher = registerForActivityResult(
@@ -87,29 +92,38 @@ class MainActivity : ComponentActivity() {
 
             TempDeGoogleTheme(themeMode = themeMode) {
                 LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
-                    viewModel.refreshAll()
+                    viewModel.refreshAll(rescanTrackers = true)
                 }
                 TempDeGoogleAppScreen(
                     viewModel = viewModel,
                     onRequestVpnAndStart = { requestVpnAndStart() },
                     onLaunchWorkProfileProvisioning = {
-                        workProfileLauncher.launch(viewModel.createProvisionWorkProfileIntent())
+                        val intent = viewModel.createProvisionWorkProfileIntent()
+                        if (intent.resolveActivity(packageManager) != null) {
+                            runCatching { workProfileLauncher.launch(intent) }
+                                .onFailure { viewModel.showBanner("Work Profile provisioning is not supported on this device.") }
+                        } else {
+                            viewModel.showBanner("Managed Work Profile provisioning is unavailable on this ROM.")
+                        }
                     },
                     onOpenAppSettings = { pkg ->
                         val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
                             data = Uri.fromParts("package", pkg, null)
                         }
-                        startActivity(intent)
+                        runCatching { startActivity(intent) }
+                            .onFailure { viewModel.showBanner("Could not open Android App Settings.") }
                     }
                 )
             }
         }
     }
 
-    private fun requestVpnAndStart() {
-        val prepareIntent = VpnService.prepare(this)
-        if (prepareIntent != null) {
-            vpnPermissionLauncher.launch(prepareIntent)
+    private fun requestVpnAndStart(): Boolean {
+        val prepareIntent = runCatching { VpnService.prepare(this) }.getOrNull()
+        return if (prepareIntent != null) {
+            runCatching { vpnPermissionLauncher.launch(prepareIntent) }
+                .onFailure { viewModel.showBanner("Failed to open system VPN permission dialog.") }
+            false
         } else {
             viewModel.startVpnFirewall()
         }

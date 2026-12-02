@@ -5,16 +5,19 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import com.tempdegoogle.app.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -37,9 +40,11 @@ enum class VpnFirewallMode(val displayName: String) {
 data class VpnFirewallState(
     val isRunning: Boolean = false,
     val mode: VpnFirewallMode = VpnFirewallMode.APP_SINKHOLE,
+    val activePackages: Set<String> = emptySet(),
     val blockedPackets: Long = 0L,
     val blockedDnsQueries: Long = 0L,
-    val lastBlockedTarget: String = ""
+    val lastBlockedTarget: String = "",
+    val errorMessage: String? = null
 )
 
 /**
@@ -71,9 +76,15 @@ class DeGoogleVpnService : VpnService() {
         return START_REDELIVER_INTENT
     }
 
+    override fun onRevoke() {
+        stopFirewall(errorMessage = "VPN disconnected by system or another VPN app.")
+        super.onRevoke()
+    }
+
     private fun startTunnel(mode: VpnFirewallMode, blockedPackages: Set<String>) {
         workerJob?.cancel()
         runCatching { tunInterface?.close() }
+        tunInterface = null
 
         val builder = Builder()
             .setSession("TempDeGoogle Firewall")
@@ -83,9 +94,10 @@ class DeGoogleVpnService : VpnService() {
         when (mode) {
             VpnFirewallMode.APP_SINKHOLE -> {
                 builder.addRoute("0.0.0.0", 0)
-                // Also capture IPv6 so dual-stack Google apps cannot leak over IPv6
-                builder.addAddress("fd00::1", 128)
-                builder.addRoute("::", 0)
+                runCatching {
+                    builder.addAddress("fd00::1", 128)
+                    builder.addRoute("::", 0)
+                }
 
                 var addedAny = false
                 for (pkg in blockedPackages) {
@@ -97,7 +109,7 @@ class DeGoogleVpnService : VpnService() {
                     }
                 }
                 if (!addedAny) {
-                    stopFirewall()
+                    stopFirewall(errorMessage = "None of the selected Google packages are installed on this device.")
                     return
                 }
             }
@@ -109,12 +121,22 @@ class DeGoogleVpnService : VpnService() {
             }
         }
 
-        val pfd = builder.establish() ?: run {
-            stopFirewall()
+        val pfd = runCatching { builder.establish() }.getOrElse { err ->
+            stopFirewall(errorMessage = "Failed to establish VPN tunnel: ${err.message ?: "Permission revoked"}")
             return
         }
+        if (pfd == null) {
+            stopFirewall(errorMessage = "Could not start VPN. Check if another VPN or Always-On VPN is active.")
+            return
+        }
+
         tunInterface = pfd
-        _state.value = VpnFirewallState(isRunning = true, mode = mode)
+        _state.value = VpnFirewallState(
+            isRunning = true,
+            mode = mode,
+            activePackages = if (mode == VpnFirewallMode.APP_SINKHOLE) blockedPackages else emptySet(),
+            errorMessage = null
+        )
 
         workerJob = scope.launch {
             if (mode == VpnFirewallMode.APP_SINKHOLE) {
@@ -155,13 +177,13 @@ class DeGoogleVpnService : VpnService() {
         }
     }
 
-    private fun runDnsSinkholeLoop(pfd: ParcelFileDescriptor) {
+    private suspend fun runDnsSinkholeLoop(pfd: ParcelFileDescriptor) = coroutineScope {
         val input = FileInputStream(pfd.fileDescriptor)
         val output = FileOutputStream(pfd.fileDescriptor)
         val buffer = ByteArray(32767)
         val upstreamAddress = InetAddress.getByName(UPSTREAM_DNS)
 
-        while (scope.isActive) {
+        while (isActive) {
             val read = runCatching { input.read(buffer) }.getOrElse { -1 }
             if (read < 0) break
             if (read == 0) continue
@@ -177,7 +199,7 @@ class DeGoogleVpnService : VpnService() {
                     )
                 }
             } else {
-                scope.launch {
+                launch {
                     dnsSemaphore.withPermit {
                         val upstreamResp = forwardDnsQuery(parsed.dnsPayload, upstreamAddress)
                         if (upstreamResp != null) {
@@ -196,7 +218,8 @@ class DeGoogleVpnService : VpnService() {
                 if (!protect(socket)) return null
                 socket.soTimeout = 2500
                 socket.send(DatagramPacket(dnsPayload, dnsPayload.size, upstreamAddress, 53))
-                val respBuf = ByteArray(4096)
+                // Cap at 1472 bytes so IPv4+UDP packet fits inside 1500-byte TUN MTU
+                val respBuf = ByteArray(1472)
                 val respPacket = DatagramPacket(respBuf, respBuf.size)
                 socket.receive(respPacket)
                 respBuf.copyOf(respPacket.length)
@@ -241,15 +264,26 @@ class DeGoogleVpnService : VpnService() {
             .setOngoing(true)
             .build()
 
-        startForeground(NOTIFICATION_ID, notification)
+        val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        } else {
+            0
+        }
+        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
     }
 
-    private fun stopFirewall() {
+    private fun stopFirewall(errorMessage: String? = null) {
         workerJob?.cancel()
         runCatching { tunInterface?.close() }
         tunInterface = null
-        _state.update { it.copy(isRunning = false) }
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        _state.update {
+            it.copy(
+                isRunning = false,
+                activePackages = emptySet(),
+                errorMessage = errorMessage
+            )
+        }
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
@@ -257,7 +291,7 @@ class DeGoogleVpnService : VpnService() {
         workerJob?.cancel()
         runCatching { tunInterface?.close() }
         scope.cancel()
-        _state.update { it.copy(isRunning = false) }
+        _state.update { it.copy(isRunning = false, activePackages = emptySet()) }
         super.onDestroy()
     }
 
@@ -285,5 +319,9 @@ class DeGoogleVpnService : VpnService() {
 
         private val _state = MutableStateFlow(VpnFirewallState())
         val state: StateFlow<VpnFirewallState> = _state.asStateFlow()
+
+        fun clearError() {
+            _state.update { it.copy(errorMessage = null) }
+        }
     }
 }
