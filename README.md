@@ -2,6 +2,18 @@
 
 An Android app (Kotlin + Jetpack Compose) that provides a **temporary, reversible GrapheneOS-inspired de-googled experience** on stock Android phones **without root**, combining four modules:
 
+## Screenshots
+
+<table>
+  <tr>
+    <td align="center"><img src="screenshots/mode.png" width="180" alt="Mode Dashboard"/><br/><sub><b>Mode</b></sub></td>
+    <td align="center"><img src="screenshots/trackers.png" width="180" alt="App Tracker Inspector"/><br/><sub><b>Trackers</b></sub></td>
+    <td align="center"><img src="screenshots/shizuku.png" width="180" alt="Shizuku Freezer"/><br/><sub><b>Shizuku</b></sub></td>
+    <td align="center"><img src="screenshots/firewall.png" width="180" alt="VPN Firewall"/><br/><sub><b>Firewall</b></sub></td>
+    <td align="center"><img src="screenshots/profile.png" width="180" alt="Work Profile"/><br/><sub><b>Profile</b></sub></td>
+  </tr>
+</table>
+
 1. **App Tracker Inspector (`com.tempdegoogle.app.privacy`)**
    - Scans installed apps locally to show which sensitive data permissions are **Granted** vs **Requested** (Location, Ad ID, Contacts, Camera, Mic, Call Log, SMS, etc.) and detects embedded analytics/ad SDKs (Firebase Analytics, AdMob, Meta SDK, AppsFlyer, Adjust, Branch, Sentry, Mixpanel, etc.).
 2. **Shizuku / ADB Package Freezer (`com.tempdegoogle.app.shizuku`)**
