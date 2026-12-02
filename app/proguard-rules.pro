@@ -1,0 +1,2 @@
+-keep class com.tempdegoogle.app.shizuku.** { *; }
+-keep class rikka.shizuku.** { *; }

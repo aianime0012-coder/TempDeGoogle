@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">TempDeGoogle</string>
+    <string name="work_profile_name">De-Googled Space</string>
+    <string name="device_admin_description">Manages an isolated, Google-free Work Profile and hides Google apps inside it.</string>
+</resources>

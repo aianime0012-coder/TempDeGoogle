@@ -1,0 +1,112 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Phone body on the left -->
+    <path
+        android:fillColor="#FF1E293B"
+        android:strokeColor="#FF64748B"
+        android:strokeWidth="1.8"
+        android:pathData="M24,25 L48,25 A4,4 0 0,1 52,29 L52,79 A4,4 0 0,1 48,83 L24,83 A4,4 0 0,1 20,79 L20,29 A4,4 0 0,1 24,25 Z" />
+
+    <!-- Phone screen -->
+    <path
+        android:fillColor="#FF0F3D24"
+        android:pathData="M23,31 L49,31 L49,75 L23,75 Z" />
+
+    <!-- Speaker notch -->
+    <path
+        android:fillColor="#FF94A3B8"
+        android:pathData="M32,27.5 L40,27.5 A0.8,0.8 0 0,1 40,29.1 L32,29.1 A0.8,0.8 0 0,1 32,27.5 Z" />
+
+    <!-- Android Bot: Antennas -->
+    <path
+        android:strokeColor="#FF4ADE80"
+        android:strokeWidth="2"
+        android:strokeLineCap="round"
+        android:pathData="M33,40 L30,36 M41,40 L44,36" />
+
+    <!-- Android Bot: Head (dome) -->
+    <path
+        android:fillColor="#FF4ADE80"
+        android:pathData="M29,46 A8,8 0 0,1 45,46 Z" />
+
+    <!-- Android Bot: Eyes -->
+    <path
+        android:fillColor="#FF090D12"
+        android:pathData="M33.5,43 A1.1,1.1 0 1,1 33.4,43 Z M40.5,43 A1.1,1.1 0 1,1 40.4,43 Z" />
+
+    <!-- Android Bot: Torso -->
+    <path
+        android:fillColor="#FF4ADE80"
+        android:pathData="M29,48 L45,48 L45,60 A2,2 0 0,1 43,62 L31,62 A2,2 0 0,1 29,60 Z" />
+
+    <!-- Android Bot: Left Arm (balance) -->
+    <path
+        android:strokeColor="#FF4ADE80"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:pathData="M27,50 L24,57" />
+
+    <!-- Android Bot: Standing Left Leg -->
+    <path
+        android:strokeColor="#FF4ADE80"
+        android:strokeWidth="3.5"
+        android:strokeLineCap="round"
+        android:pathData="M33,62 L33,71" />
+
+    <!-- Android Bot: Kicking Right Leg (extended dynamically toward the G!) -->
+    <path
+        android:strokeColor="#FF4ADE80"
+        android:strokeWidth="3.8"
+        android:strokeLineCap="round"
+        android:pathData="M42,60 L60,52" />
+
+    <!-- Impact / Kick Burst Lines -->
+    <path
+        android:strokeColor="#FFFBBF24"
+        android:strokeWidth="2"
+        android:strokeLineCap="round"
+        android:pathData="M61,44 L65,40 M63,52 L67,52 M61,59 L65,63" />
+
+    <!-- Tilted White Disc being kicked out -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M76,37 A11.5,11.5 0 1,1 75.9,37 Z" />
+
+    <!-- Stylized 'G' inside the disc (4 Google colors) -->
+    <!-- Top Red Arc -->
+    <path
+        android:strokeColor="#FFEA4335"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:pathData="M81,43 A7,7 0 0,0 70.5,43.5" />
+    <!-- Left Yellow Arc -->
+    <path
+        android:strokeColor="#FFFBBC05"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:pathData="M70.5,43.5 A7,7 0 0,0 70.5,53.5" />
+    <!-- Bottom Green Arc -->
+    <path
+        android:strokeColor="#FF34A853"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:pathData="M70.5,53.5 A7,7 0 0,0 82,52.5" />
+    <!-- Right Blue Bar + Arc -->
+    <path
+        android:strokeColor="#FF4285F4"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:pathData="M82,52.5 L82,48.5 L76.5,48.5" />
+
+    <!-- Motion trail behind the kicked G -->
+    <path
+        android:strokeColor="#FF38BDF8"
+        android:strokeWidth="1.6"
+        android:strokeLineCap="round"
+        android:pathData="M56,37 L63,37 M54,67 L62,67" />
+
+</vector>
