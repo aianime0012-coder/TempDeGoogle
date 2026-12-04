@@ -1,0 +1,3 @@
+- Align app versionCode (2) and versionName (1.0.2) with GitHub release tag
+- Add Fastlane metadata and screenshots for ShizuStore and F-Droid
+- Disable encrypted dependenciesInfo metadata block in release APKs

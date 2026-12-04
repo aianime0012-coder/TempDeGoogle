@@ -1,0 +1,1 @@
+Temporary, reversible GrapheneOS-inspired de-googling without root

@@ -1,0 +1,6 @@
+TempDeGoogle gives stock Android phones a temporary, reversible GrapheneOS-inspired de-googled experience without root by combining four modules:
+
+- App Tracker Inspector: Scans installed apps locally to compare granted vs requested sensitive permissions and detect common embedded analytics/ad SDKs.
+- Shizuku Package Freezer: Uses Shizuku (ADB shell UID 2000) to disable and re-enable Google packages with Telemetry Only, Apps + Telemetry, Strict presets, and one-tap Restore All.
+- Local No-Root VPN Firewall: Routes selected Google packages or DNS telemetry queries (NXDOMAIN with Quad9 9.9.9.9 forwarding) through a local Android VpnService.
+- Isolated Work Profile: Uses DevicePolicyManager to provision and manage an isolated De-Googled Space Work Profile without a Google account.
