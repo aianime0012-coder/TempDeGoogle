@@ -117,6 +117,11 @@ class DeGoogleVpnService : VpnService() {
             VpnFirewallMode.DNS_TELEMETRY_SINKHOLE -> {
                 builder.addDnsServer("10.0.0.2")
                 builder.addRoute("10.0.0.2", 32)
+                runCatching {
+                    builder.addAddress("fd00::1", 128)
+                    builder.addDnsServer("fd00::2")
+                    builder.addRoute("fd00::2", 128)
+                }
                 runCatching { builder.addDisallowedApplication(packageName) }
             }
         }
@@ -188,7 +193,7 @@ class DeGoogleVpnService : VpnService() {
             if (read < 0) break
             if (read == 0) continue
 
-            val parsed = DnsPacketParser.parseIpv4UdpDns(buffer, read) ?: continue
+            val parsed = DnsPacketParser.parseUdpDns(buffer, read) ?: continue
             if (GoogleBlocklist.isBlockedDomain(parsed.queryDomain)) {
                 val nxResponse = DnsPacketParser.buildNxDomainResponse(parsed)
                 synchronized(writeLock) { runCatching { output.write(nxResponse) } }
