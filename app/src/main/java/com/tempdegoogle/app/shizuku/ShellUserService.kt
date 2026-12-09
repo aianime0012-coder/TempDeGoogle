@@ -16,9 +16,11 @@ class ShellUserService @Keep constructor() : IShellUserService.Stub() {
         exitProcess(0)
     }
 
-    override fun exec(command: String): String {
+    override fun setPackageEnabled(packageName: String, userId: Int, enable: Boolean): String {
+        val args = buildPmCommandArgs(packageName, userId, enable)
+            ?: return "EXIT=-1\nInvalid packageName or userId"
         return try {
-            val process = ProcessBuilder("sh", "-c", command)
+            val process = ProcessBuilder(args)
                 .redirectErrorStream(true)
                 .start()
             val finished = process.waitFor(10, TimeUnit.SECONDS)
@@ -32,6 +34,16 @@ class ShellUserService @Keep constructor() : IShellUserService.Stub() {
             "EXIT=${process.exitValue()}\n$output".trim()
         } catch (e: Exception) {
             "EXIT=-1\n${e.message.orEmpty()}"
+        }
+    }
+
+    companion object {
+        private val PACKAGE_NAME_REGEX = Regex("^[a-zA-Z0-9_.]+$")
+
+        internal fun buildPmCommandArgs(packageName: String, userId: Int, enable: Boolean): List<String>? {
+            if (userId < 0 || !PACKAGE_NAME_REGEX.matches(packageName)) return null
+            val subcommand = if (enable) "enable" else "disable-user"
+            return listOf("pm", subcommand, "--user", userId.toString(), packageName)
         }
     }
 }

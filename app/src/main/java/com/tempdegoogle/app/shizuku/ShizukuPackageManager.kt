@@ -191,12 +191,8 @@ class ShizukuPackageManager(private val context: Context) {
             refreshStatus()
             return@withContext false
         }
-        val cmd = if (enable) {
-            "pm enable --user $currentUserId $packageName"
-        } else {
-            "pm disable-user --user $currentUserId $packageName"
-        }
-        val result = runCatching { service.exec(cmd) }.getOrElse {
+        val action = if (enable) "pm enable" else "pm disable-user"
+        val result = runCatching { service.setPackageEnabled(packageName, currentUserId, enable) }.getOrElse {
             shellService = null
             refreshStatus()
             "EXIT=-1\n${it.message}"
@@ -205,7 +201,7 @@ class ShizukuPackageManager(private val context: Context) {
         if (success) {
             updateFrozenSet(packageName, frozen = !enable)
         }
-        _lastLog.value = "$cmd -> ${result.lineSequence().drop(1).firstOrNull().orEmpty()}"
+        _lastLog.value = "$action --user $currentUserId $packageName -> ${result.lineSequence().drop(1).firstOrNull().orEmpty()}"
         if (refreshAfter) {
             refreshInstalledPackages()
         }
