@@ -42,7 +42,53 @@ class DnsPacketParserTest {
         assertEquals(3, flagsByte2 and 0x0F)   // RCODE = 3 (NXDOMAIN)
     }
 
-    private fun buildSampleDnsQueryPacket(domain: String): ByteArray {
+    @Test
+    fun `parses ipv6 udp dns query and builds nxdomain response with checksum`() {
+        val srcIp6 = byteArrayOf(0xfd.toByte(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1)
+        val dstIp6 = byteArrayOf(0xfd.toByte(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2)
+        val queryPacket = buildSampleIpv6DnsQueryPacket("firebase.googleapis.com", srcIp6, dstIp6)
+
+        val parsed = DnsPacketParser.parseUdpDns(queryPacket, queryPacket.size)
+        assertNotNull(parsed)
+        assertEquals("firebase.googleapis.com", parsed!!.queryDomain)
+        assertEquals(6, parsed.ipVersion)
+
+        val response = DnsPacketParser.buildNxDomainResponse(parsed)
+        assertEquals(6, (response[0].toInt() ushr 4) and 0x0F)
+        assertArrayEquals(dstIp6, response.copyOfRange(8, 24))
+        assertArrayEquals(srcIp6, response.copyOfRange(24, 40))
+
+        // IPv6 UDP checksum at offset 40 + 6 = 46 must be non-zero
+        val udpChecksum = ((response[46].toInt() and 0xFF) shl 8) or (response[47].toInt() and 0xFF)
+        assertTrue(udpChecksum != 0)
+
+        // DNS flags at offset 40 (IPv6) + 8 (UDP) + 2 = 50
+        val flagsByte1 = response[50].toInt() and 0xFF
+        val flagsByte2 = response[51].toInt() and 0xFF
+        assertTrue((flagsByte1 and 0x80) != 0)
+        assertEquals(3, flagsByte2 and 0x0F)
+    }
+
+    private fun buildSampleIpv6DnsQueryPacket(domain: String, srcIp6: ByteArray, dstIp6: ByteArray): ByteArray {
+        val dnsPayload = buildSampleDnsPayload(domain)
+        val udpLen = 8 + dnsPayload.size
+        val pkt = ByteArray(40 + udpLen)
+        val buf = ByteBuffer.wrap(pkt).order(ByteOrder.BIG_ENDIAN)
+        buf.putInt(0x60000000) // Version 6
+        buf.putShort(udpLen.toShort())
+        buf.put(17) // Next Header = UDP
+        buf.put(64) // Hop Limit
+        buf.put(srcIp6)
+        buf.put(dstIp6)
+        buf.putShort(51234.toShort())
+        buf.putShort(53)
+        buf.putShort(udpLen.toShort())
+        buf.putShort(0)
+        buf.put(dnsPayload)
+        return pkt
+    }
+
+    private fun buildSampleDnsPayload(domain: String): ByteArray {
         val qnameBytes = mutableListOf<Byte>()
         for (label in domain.split(".")) {
             qnameBytes.add(label.length.toByte())
@@ -59,6 +105,11 @@ class DnsPacketParserTest {
         val qtypeOffset = 12 + qnameBytes.size
         dnsPayload[qtypeOffset + 1] = 0x01 // A
         dnsPayload[qtypeOffset + 3] = 0x01 // IN
+        return dnsPayload
+    }
+
+    private fun buildSampleDnsQueryPacket(domain: String): ByteArray {
+        val dnsPayload = buildSampleDnsPayload(domain)
 
         val totalLen = 20 + 8 + dnsPayload.size
         val pkt = ByteArray(totalLen)

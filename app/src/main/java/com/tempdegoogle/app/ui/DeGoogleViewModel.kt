@@ -3,6 +3,8 @@ package com.tempdegoogle.app.ui
 import android.app.Application
 import android.content.Context
 import android.content.Intent
+import android.os.Build
+import android.provider.Settings
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -218,6 +220,9 @@ class DeGoogleViewModel(application: Application) : AndroidViewModel(application
             _bannerMessage.value = "Select at least one Google package in the Firewall tab."
             return false
         }
+        if (_vpnMode.value == VpnFirewallMode.DNS_TELEMETRY_SINKHOLE) {
+            warnIfPrivateDnsEnabled()
+        }
         val intent = Intent(app, DeGoogleVpnService::class.java).apply {
             action = DeGoogleVpnService.ACTION_START
             putExtra(DeGoogleVpnService.EXTRA_MODE, _vpnMode.value.name)
@@ -225,6 +230,17 @@ class DeGoogleViewModel(application: Application) : AndroidViewModel(application
         }
         ContextCompat.startForegroundService(app, intent)
         return true
+    }
+
+    private fun warnIfPrivateDnsEnabled() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
+        val mode = runCatching {
+            Settings.Global.getString(app.contentResolver, "private_dns_mode")
+        }.getOrNull()
+        if (mode == "hostname" || mode == "opportunistic") {
+            _bannerMessage.value =
+                "Android Private DNS ($mode) is enabled and may bypass the local DNS blocker."
+        }
     }
 
     fun stopVpnFirewall() {
