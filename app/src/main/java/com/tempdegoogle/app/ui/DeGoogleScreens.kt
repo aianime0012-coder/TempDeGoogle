@@ -362,6 +362,7 @@ fun TempDeGoogleAppScreen(
                 status = workProfileStatus,
                 isBusy = isBusy,
                 onProvision = onLaunchWorkProfileProvisioning,
+                onOpenInWorkProfile = { viewModel.openInWorkProfile() },
                 onHideGoogle = { viewModel.hideGoogleAppsInWorkProfile(true) },
                 onUnhideGoogle = { viewModel.hideGoogleAppsInWorkProfile(false) },
                 onToggleIsolation = { viewModel.setCrossProfileIsolation(it) },
@@ -1129,6 +1130,25 @@ private fun FirewallTab(
         }
 
         if (selectedMode == VpnFirewallMode.APP_SINKHOLE) {
+            val coreGmsSelected = GooglePackageCatalog.packages.any {
+                it.tier == DeGoogleTier.CORE_SERVICES && it.packageName in firewalledPackages
+            }
+            if (coreGmsSelected) {
+                item {
+                    Surface(
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                        shape = MaterialTheme.shapes.small,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            "Core GMS (Play Services/Store/GSF) is selected. Blocking its network can break GPay, Play Store, and Google 2FA prompts.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
+                }
+            }
             item {
                 Text(
                     "Firewalled Google Packages (${firewalledPackages.size} selected)",
@@ -1173,6 +1193,7 @@ private fun WorkProfileTab(
     status: WorkProfileStatus,
     isBusy: Boolean,
     onProvision: () -> Unit,
+    onOpenInWorkProfile: () -> Unit,
     onHideGoogle: () -> Unit,
     onUnhideGoogle: () -> Unit,
     onToggleIsolation: (Boolean) -> Unit,
@@ -1218,12 +1239,16 @@ private fun WorkProfileTab(
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Text(
-                                    "A Work Profile already exists on this phone. Open the TempDeGoogle icon inside your Work tab to hide apps or wipe it.",
+                                    "A Work Profile already exists on this phone. Open TempDeGoogle inside the Work Profile to manage or wipe it.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSecondaryContainer,
                                     modifier = Modifier.padding(12.dp)
                                 )
                             }
+                            OutlinedButton(
+                                onClick = onOpenInWorkProfile,
+                                modifier = Modifier.fillMaxWidth()
+                            ) { Text("Open in Work Profile") }
                         }
                     } else {
                         StatusPill(

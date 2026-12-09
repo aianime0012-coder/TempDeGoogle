@@ -244,7 +244,6 @@ class DeGoogleViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun stopVpnFirewall() {
-        if (!DeGoogleVpnService.state.value.isRunning) return
         val intent = Intent(app, DeGoogleVpnService::class.java).apply {
             action = DeGoogleVpnService.ACTION_STOP
         }
@@ -271,6 +270,12 @@ class DeGoogleViewModel(application: Application) : AndroidViewModel(application
         _workProfileStatus.value = workProfile.getStatus()
         if (!ok) {
             _bannerMessage.value = "Could not update cross-profile restriction."
+        }
+    }
+
+    fun openInWorkProfile() {
+        if (!workProfile.openInWorkProfile()) {
+            _bannerMessage.value = "Could not launch Work Profile app. Open TempDeGoogle from your Work tab."
         }
     }
 

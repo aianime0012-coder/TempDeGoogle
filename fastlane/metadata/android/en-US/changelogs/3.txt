@@ -1,0 +1,4 @@
+- Merge community fixes for Shizuku AIDL hardening, VPN session race safety, and IPv6 DNS sinkhole
+- Exclude Play Services, Play Store, and GSF from default App Firewall list so Balanced mode preserves GPay/2FA
+- Always send ACTION_STOP on Stop Firewall and warn when Core GMS is selected in Firewall
+- Verify DNS transaction ID on forwarded responses and add one-tap Open in Work Profile button

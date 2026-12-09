@@ -21,6 +21,13 @@ data class ParsedDnsUdpPacket(
  */
 object DnsPacketParser {
 
+    fun isMatchingDnsResponse(response: ByteArray, length: Int, expectedTransactionId: Int): Boolean {
+        if (length < 12 || length > response.size) return false
+        val txId = ((response[0].toInt() and 0xFF) shl 8) or (response[1].toInt() and 0xFF)
+        val isResponse = (response[2].toInt() and 0x80) != 0
+        return txId == expectedTransactionId && isResponse
+    }
+
     fun parseUdpDns(packet: ByteArray, length: Int): ParsedDnsUdpPacket? {
         if (length < 1) return null
         return when ((packet[0].toInt() ushr 4) and 0x0F) {

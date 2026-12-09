@@ -233,7 +233,7 @@ class DeGoogleVpnService : VpnService() {
                     } else {
                         launch {
                             dnsSemaphore.withPermit {
-                                val upstreamResp = forwardDnsQuery(parsed.dnsPayload, upstreamAddress)
+                                val upstreamResp = forwardDnsQuery(parsed.dnsPayload, upstreamAddress, parsed.transactionId)
                                 if (upstreamResp != null) {
                                     val replyPacket = DnsPacketParser.buildUpstreamDnsResponse(parsed, upstreamResp)
                                     synchronized(writeLock) { runCatching { output.write(replyPacket) } }
@@ -246,16 +246,23 @@ class DeGoogleVpnService : VpnService() {
         }
     }
 
-    private fun forwardDnsQuery(dnsPayload: ByteArray, upstreamAddress: InetAddress): ByteArray? {
+    private fun forwardDnsQuery(
+        dnsPayload: ByteArray,
+        upstreamAddress: InetAddress,
+        expectedTransactionId: Int
+    ): ByteArray? {
         return runCatching {
             DatagramSocket().use { socket ->
                 if (!protect(socket)) return null
                 socket.soTimeout = 2500
                 socket.send(DatagramPacket(dnsPayload, dnsPayload.size, upstreamAddress, 53))
-                // Cap at 1472 bytes so IPv4+UDP packet fits inside 1500-byte TUN MTU
-                val respBuf = ByteArray(1472)
+                // Cap at 1452 bytes so IPv6+UDP (48 B) fits inside 1500-byte TUN MTU
+                val respBuf = ByteArray(1452)
                 val respPacket = DatagramPacket(respBuf, respBuf.size)
                 socket.receive(respPacket)
+                if (!DnsPacketParser.isMatchingDnsResponse(respBuf, respPacket.length, expectedTransactionId)) {
+                    return null
+                }
                 respBuf.copyOf(respPacket.length)
             }
         }.getOrNull()
@@ -353,15 +360,16 @@ class DeGoogleVpnService : VpnService() {
         private const val UPSTREAM_DNS = "9.9.9.9"
 
         val DEFAULT_FIREWALLED_PACKAGES = setOf(
-            "com.google.android.gms",
-            "com.android.vending",
-            "com.google.android.gsf",
             "com.google.android.googlequicksearchbox",
             "com.android.chrome",
             "com.google.android.youtube",
             "com.google.android.gms.location.history",
             "com.google.android.adservices.api",
-            "com.google.android.feedback"
+            "com.google.android.feedback",
+            "com.google.mainline.telemetry",
+            "com.google.android.partnersetup",
+            "com.google.android.apps.turbo",
+            "com.google.android.as"
         )
 
         private val sessionTracker = VpnSessionTracker()

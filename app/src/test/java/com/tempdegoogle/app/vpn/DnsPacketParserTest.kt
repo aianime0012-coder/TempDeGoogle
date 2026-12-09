@@ -69,6 +69,25 @@ class DnsPacketParserTest {
         assertEquals(3, flagsByte2 and 0x0F)
     }
 
+    @Test
+    fun `validates dns response transaction id and qr bit`() {
+        val validResp = ByteArray(12).apply {
+            this[0] = 0x12
+            this[1] = 0x34
+            this[2] = 0x81.toByte()
+        }
+        assertTrue(DnsPacketParser.isMatchingDnsResponse(validResp, validResp.size, 0x1234))
+        assertFalse(DnsPacketParser.isMatchingDnsResponse(validResp, validResp.size, 0x9999))
+
+        val queryNotResp = ByteArray(12).apply {
+            this[0] = 0x12
+            this[1] = 0x34
+            this[2] = 0x01
+        }
+        assertFalse(DnsPacketParser.isMatchingDnsResponse(queryNotResp, queryNotResp.size, 0x1234))
+        assertFalse(DnsPacketParser.isMatchingDnsResponse(validResp, 8, 0x1234))
+    }
+
     private fun buildSampleIpv6DnsQueryPacket(domain: String, srcIp6: ByteArray, dstIp6: ByteArray): ByteArray {
         val dnsPayload = buildSampleDnsPayload(domain)
         val udpLen = 8 + dnsPayload.size

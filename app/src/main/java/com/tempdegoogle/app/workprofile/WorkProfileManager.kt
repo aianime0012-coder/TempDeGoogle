@@ -4,9 +4,12 @@ import android.app.admin.DevicePolicyManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.LauncherApps
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Process
 import android.os.UserManager
+import com.tempdegoogle.app.MainActivity
 import com.tempdegoogle.app.shizuku.GooglePackageCatalog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -96,9 +99,23 @@ class WorkProfileManager(private val context: Context) {
         }
     }
 
+    fun openInWorkProfile(): Boolean {
+        val launcherApps = context.getSystemService(Context.LAUNCHER_APPS_SERVICE) as? LauncherApps
+            ?: return false
+        val currentUser = Process.myUserHandle()
+        val workUser = userManager.userProfiles.firstOrNull { it != currentUser } ?: return false
+        val component = ComponentName(context.packageName, MainActivity::class.java.name)
+        return runCatching {
+            launcherApps.startMainActivity(component, workUser, null, null)
+            true
+        }.getOrDefault(false)
+    }
+
     @Suppress("DEPRECATION")
     fun wipeWorkProfile(): Boolean {
-        if (!dpm.isProfileOwnerApp(context.packageName)) return false
+        if (!dpm.isProfileOwnerApp(context.packageName) || dpm.isDeviceOwnerApp(context.packageName)) {
+            return false
+        }
         return runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 dpm.wipeDevice(0)

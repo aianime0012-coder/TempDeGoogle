@@ -8,6 +8,7 @@ import android.content.Intent
 import android.os.Build
 import android.os.UserManager
 import com.tempdegoogle.app.R
+import com.tempdegoogle.app.shizuku.DeGoogleTier
 import com.tempdegoogle.app.shizuku.GooglePackageCatalog
 
 class DeGoogleDeviceAdminReceiver : DeviceAdminReceiver() {
@@ -24,8 +25,11 @@ class DeGoogleDeviceAdminReceiver : DeviceAdminReceiver() {
             runCatching { dpm.setProfileName(admin, context.getString(R.string.work_profile_name)) }
             runCatching { dpm.setProfileEnabled(admin) }
 
+            // Hide telemetry & Google user apps by default; keep core GMS available unless user hides it
             for (spec in GooglePackageCatalog.packages) {
-                runCatching { dpm.setApplicationHidden(admin, spec.packageName, true) }
+                if (spec.tier != DeGoogleTier.CORE_SERVICES) {
+                    runCatching { dpm.setApplicationHidden(admin, spec.packageName, true) }
+                }
             }
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {

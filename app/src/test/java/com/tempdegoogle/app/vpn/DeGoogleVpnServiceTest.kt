@@ -24,4 +24,11 @@ class DeGoogleVpnServiceTest {
         assertTrue(tracker.endSessionIfCurrent(second))
         assertFalse(tracker.isCurrent(second))
     }
+
+    @Test
+    fun defaultFirewalledPackages_excludesCoreGms() {
+        assertFalse("com.google.android.gms" in DeGoogleVpnService.DEFAULT_FIREWALLED_PACKAGES)
+        assertFalse("com.android.vending" in DeGoogleVpnService.DEFAULT_FIREWALLED_PACKAGES)
+        assertFalse("com.google.android.gsf" in DeGoogleVpnService.DEFAULT_FIREWALLED_PACKAGES)
+    }
 }
