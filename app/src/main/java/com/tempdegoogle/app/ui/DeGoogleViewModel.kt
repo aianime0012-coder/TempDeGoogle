@@ -279,10 +279,55 @@ class DeGoogleViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun setWorkProfilePaused(pause: Boolean) {
+        val userId = _workProfileStatus.value.workProfileUserId
+        if (userId == null) {
+            _bannerMessage.value = "No secondary Work Profile found."
+            return
+        }
+        if (shizukuStatus.value != ShizukuStatus.READY) {
+            _bannerMessage.value = "Start and authorize Shizuku to pause/resume the Work Profile from here."
+            return
+        }
+        if (_isBusy.value) return
+        viewModelScope.launch {
+            _isBusy.value = true
+            val ok = shizuku.setWorkProfileRunning(userId, running = !pause)
+            _workProfileStatus.value = workProfile.getStatus()
+            _bannerMessage.value = when {
+                ok && pause -> "Work Profile paused."
+                ok && !pause -> "Work Profile resumed."
+                else -> "Failed to update Work Profile state via Shizuku."
+            }
+            _isBusy.value = false
+        }
+    }
+
     fun wipeWorkProfile() {
-        val ok = workProfile.wipeWorkProfile()
-        if (!ok) {
-            _bannerMessage.value = "Open TempDeGoogle inside the Work Profile to wipe it."
+        val status = workProfile.getStatus()
+        if (status.isRunningInsideWorkProfile) {
+            if (!workProfile.wipeWorkProfile()) {
+                _bannerMessage.value = "Could not wipe Work Profile."
+            }
+            return
+        }
+
+        val userId = status.workProfileUserId
+        if (shizukuStatus.value == ShizukuStatus.READY && userId != null) {
+            if (_isBusy.value) return
+            viewModelScope.launch {
+                _isBusy.value = true
+                val ok = shizuku.removeWorkProfile(userId)
+                _workProfileStatus.value = workProfile.getStatus()
+                _bannerMessage.value = if (ok) {
+                    "Work Profile removed from device."
+                } else {
+                    "Failed to remove Work Profile via Shizuku."
+                }
+                _isBusy.value = false
+            }
+        } else if (!workProfile.openInWorkProfile()) {
+            _bannerMessage.value = "Start Shizuku or open TempDeGoogle inside the Work Profile to remove it."
         }
     }
 

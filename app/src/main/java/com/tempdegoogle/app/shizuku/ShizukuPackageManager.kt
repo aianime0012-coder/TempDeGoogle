@@ -237,6 +237,41 @@ class ShizukuPackageManager(private val context: Context) {
         count
     }
 
+    suspend fun setWorkProfileRunning(userId: Int, running: Boolean): Boolean = withContext(Dispatchers.IO) {
+        if (userId <= 0) return@withContext false
+        val service = shellService ?: run {
+            _lastLog.value = "Shizuku shell service is not ready."
+            refreshStatus()
+            return@withContext false
+        }
+        val result = runCatching { service.setWorkProfileRunning(userId, running) }.getOrElse {
+            shellService = null
+            refreshStatus()
+            "EXIT=-1\n${it.message}"
+        }
+        val success = result.startsWith("EXIT=0")
+        val action = if (running) "am start-user $userId" else "am stop-user -f $userId"
+        _lastLog.value = "$action -> ${result.lineSequence().drop(1).firstOrNull().orEmpty()}"
+        success
+    }
+
+    suspend fun removeWorkProfile(userId: Int): Boolean = withContext(Dispatchers.IO) {
+        if (userId <= 0) return@withContext false
+        val service = shellService ?: run {
+            _lastLog.value = "Shizuku shell service is not ready."
+            refreshStatus()
+            return@withContext false
+        }
+        val result = runCatching { service.removeWorkProfile(userId) }.getOrElse {
+            shellService = null
+            refreshStatus()
+            "EXIT=-1\n${it.message}"
+        }
+        val success = result.startsWith("EXIT=0")
+        _lastLog.value = "pm remove-user --wait $userId -> ${result.lineSequence().drop(1).firstOrNull().orEmpty()}"
+        success
+    }
+
     private fun getFrozenByUsSet(): Set<String> =
         prefs.getStringSet(KEY_FROZEN_PACKAGES, emptySet())?.toSet() ?: emptySet()
 

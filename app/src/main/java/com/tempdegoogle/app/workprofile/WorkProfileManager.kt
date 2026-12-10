@@ -8,6 +8,7 @@ import android.content.pm.LauncherApps
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Process
+import android.os.UserHandle
 import android.os.UserManager
 import com.tempdegoogle.app.MainActivity
 import com.tempdegoogle.app.shizuku.GooglePackageCatalog
@@ -18,6 +19,8 @@ data class WorkProfileStatus(
     val isProvisioningSupported: Boolean,
     val isRunningInsideWorkProfile: Boolean,
     val hasSecondaryProfileOnDevice: Boolean,
+    val workProfileUserId: Int? = null,
+    val isWorkProfilePaused: Boolean = false,
     val hiddenGoogleAppsCount: Int,
     val crossProfileIsolated: Boolean
 )
@@ -31,7 +34,19 @@ class WorkProfileManager(private val context: Context) {
     fun getStatus(): WorkProfileStatus {
         val supported = context.packageManager.hasSystemFeature(PackageManager.FEATURE_MANAGED_USERS)
         val isProfileOwner = dpm.isProfileOwnerApp(context.packageName)
-        val hasSecondary = userManager.userProfiles.size > 1
+        val currentUser = Process.myUserHandle()
+        val workUser = userManager.userProfiles.firstOrNull { it != currentUser }
+        val hasSecondary = workUser != null
+        val workUserId = workUser?.let { parseUserId(it) }
+        val isPaused = if (workUser != null && !isProfileOwner) {
+            runCatching {
+                val quiet = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && userManager.isQuietModeEnabled(workUser)
+                val stopped = !userManager.isUserRunning(workUser)
+                quiet || stopped
+            }.getOrDefault(false)
+        } else {
+            false
+        }
 
         var hiddenCount = 0
         var isolated = false
@@ -54,9 +69,17 @@ class WorkProfileManager(private val context: Context) {
             isProvisioningSupported = supported,
             isRunningInsideWorkProfile = isProfileOwner,
             hasSecondaryProfileOnDevice = hasSecondary,
+            workProfileUserId = workUserId,
+            isWorkProfilePaused = isPaused,
             hiddenGoogleAppsCount = hiddenCount,
             crossProfileIsolated = isolated
         )
+    }
+
+    private fun parseUserId(handle: UserHandle): Int? {
+        val fromText = Regex("\\d+").find(handle.toString())?.value?.toIntOrNull()
+        val id = fromText ?: handle.hashCode()
+        return id.takeIf { it > 0 }
     }
 
     fun createProvisionIntent(): Intent {

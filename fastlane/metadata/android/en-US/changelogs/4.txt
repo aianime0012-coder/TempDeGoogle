@@ -1,0 +1,2 @@
+- Pause, resume, and wipe/remove the Work Profile directly from the main app via Shizuku without opening Android Settings
+- Fall back to launching the Work Profile instance for direct one-tap wipe when Shizuku is not active

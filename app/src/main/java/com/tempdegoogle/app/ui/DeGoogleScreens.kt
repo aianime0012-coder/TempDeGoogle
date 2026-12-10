@@ -360,9 +360,11 @@ fun TempDeGoogleAppScreen(
             4 -> WorkProfileTab(
                 modifier = modifier,
                 status = workProfileStatus,
+                shizukuReady = shizukuStatus == ShizukuStatus.READY,
                 isBusy = isBusy,
                 onProvision = onLaunchWorkProfileProvisioning,
                 onOpenInWorkProfile = { viewModel.openInWorkProfile() },
+                onTogglePauseWorkProfile = { pause -> viewModel.setWorkProfilePaused(pause) },
                 onHideGoogle = { viewModel.hideGoogleAppsInWorkProfile(true) },
                 onUnhideGoogle = { viewModel.hideGoogleAppsInWorkProfile(false) },
                 onToggleIsolation = { viewModel.setCrossProfileIsolation(it) },
@@ -1191,9 +1193,11 @@ private fun FirewallTab(
 private fun WorkProfileTab(
     modifier: Modifier,
     status: WorkProfileStatus,
+    shizukuReady: Boolean,
     isBusy: Boolean,
     onProvision: () -> Unit,
     onOpenInWorkProfile: () -> Unit,
+    onTogglePauseWorkProfile: (Boolean) -> Unit,
     onHideGoogle: () -> Unit,
     onUnhideGoogle: () -> Unit,
     onToggleIsolation: (Boolean) -> Unit,
@@ -1233,22 +1237,41 @@ private fun WorkProfileTab(
                                 color = MaterialTheme.colorScheme.error
                             )
                         } else if (status.hasSecondaryProfileOnDevice) {
-                            Surface(
-                                color = MaterialTheme.colorScheme.secondaryContainer,
-                                shape = MaterialTheme.shapes.small,
+                            StatusPill(
+                                text = if (status.isWorkProfilePaused) "WORK PROFILE PAUSED" else "WORK PROFILE ACTIVE",
+                                color = if (status.isWorkProfilePaused) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    onClick = { onTogglePauseWorkProfile(!status.isWorkProfilePaused) },
+                                    enabled = shizukuReady && !isBusy,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(if (status.isWorkProfilePaused) "Resume Profile" else "Pause Profile")
+                                }
+                                OutlinedButton(
+                                    onClick = onOpenInWorkProfile,
+                                    enabled = !isBusy,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Open Profile")
+                                }
+                            }
+                            Button(
+                                onClick = onRequestWipe,
+                                enabled = !isBusy,
+                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
+                                Text(if (shizukuReady) "Wipe & Remove Work Profile" else "Open & Wipe Work Profile")
+                            }
+                            if (!shizukuReady) {
                                 Text(
-                                    "A Work Profile already exists on this phone. Open TempDeGoogle inside the Work Profile to manage or wipe it.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    modifier = Modifier.padding(12.dp)
+                                    "Tip: Enable Shizuku to pause, resume, or remove the Work Profile directly from here without opening it.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
-                            OutlinedButton(
-                                onClick = onOpenInWorkProfile,
-                                modifier = Modifier.fillMaxWidth()
-                            ) { Text("Open in Work Profile") }
                         }
                     } else {
                         StatusPill(

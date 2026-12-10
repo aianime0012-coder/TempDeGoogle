@@ -25,4 +25,26 @@ class ShellUserServiceTest {
         assertNull(ShellUserService.buildPmCommandArgs("com.foo\nid", userId = 0, enable = true))
         assertNull(ShellUserService.buildPmCommandArgs("com.google.android.gms", userId = -1, enable = true))
     }
+
+    @Test
+    fun workProfileArgs_requirePositiveUserId() {
+        assertEquals(
+            listOf("am", "start-user", "10"),
+            ShellUserService.buildWorkProfileRunningArgs(userId = 10, running = true)
+        )
+        assertEquals(
+            listOf("am", "stop-user", "-f", "10"),
+            ShellUserService.buildWorkProfileRunningArgs(userId = 10, running = false)
+        )
+        assertEquals(
+            listOf("pm", "remove-user", "--wait", "10"),
+            ShellUserService.buildRemoveWorkProfileArgs(userId = 10)
+        )
+
+        // Never allow stopping or removing primary user 0 or negative IDs
+        assertNull(ShellUserService.buildWorkProfileRunningArgs(userId = 0, running = false))
+        assertNull(ShellUserService.buildWorkProfileRunningArgs(userId = -1, running = true))
+        assertNull(ShellUserService.buildRemoveWorkProfileArgs(userId = 0))
+        assertNull(ShellUserService.buildRemoveWorkProfileArgs(userId = -5))
+    }
 }
