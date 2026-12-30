@@ -38,6 +38,7 @@ class ShizukuPackageManager(private val context: Context) {
 
     private val prefs = context.getSharedPreferences("temp_degoogle_shizuku", Context.MODE_PRIVATE)
     private val prefsMutex = Mutex()
+    private val opMutex = Mutex()
     private val isBinding = AtomicBoolean(false)
 
     private val _status = MutableStateFlow(ShizukuStatus.NOT_RUNNING)
@@ -80,13 +81,14 @@ class ShizukuPackageManager(private val context: Context) {
         override fun onBindingDied(name: ComponentName?) {
             shellService = null
             isBinding.set(false)
-            _lastLog.value = "Shizuku shell service died; reconnecting..."
-            refreshStatus()
+            _lastLog.value = "Shizuku shell service died; tap Retry to reconnect."
+            _status.value = ShizukuStatus.NOT_RUNNING
         }
 
         override fun onNullBinding(name: ComponentName?) {
             shellService = null
             isBinding.set(false)
+            _lastLog.value = "Shizuku shell service returned null binding."
             _status.value = ShizukuStatus.NOT_RUNNING
         }
     }
@@ -105,6 +107,7 @@ class ShizukuPackageManager(private val context: Context) {
         }
     }
 
+    @Volatile
     private var listenersRegistered = false
 
     fun registerListeners() {
@@ -141,11 +144,17 @@ class ShizukuPackageManager(private val context: Context) {
         if (forceRebind) {
             isBinding.set(false)
         }
-        _status.value = ShizukuStatus.BINDING
         if (isBinding.compareAndSet(false, true)) {
+            if (shellService != null) {
+                isBinding.set(false)
+                _status.value = ShizukuStatus.READY
+                return
+            }
+            _status.value = ShizukuStatus.BINDING
             runCatching { Shizuku.bindUserService(userServiceArgs, serviceConnection) }
                 .onFailure {
                     isBinding.set(false)
+                    _status.value = ShizukuStatus.NOT_RUNNING
                     _lastLog.value = "Bind failed: ${it.message}"
                 }
         }
@@ -161,17 +170,30 @@ class ShizukuPackageManager(private val context: Context) {
 
     suspend fun refreshInstalledPackages() = withContext(Dispatchers.IO) {
         val pm = context.packageManager
-        val frozenSet = getFrozenByUsSet()
+        val initialFrozen = getFrozenByUsSet()
+        val toPrune = HashSet<String>()
         val found = GooglePackageCatalog.packages.mapNotNull { spec ->
             try {
                 val info = pm.getApplicationInfo(spec.packageName, PackageManager.MATCH_DISABLED_COMPONENTS)
+                if (info.enabled && spec.packageName in initialFrozen) {
+                    toPrune.add(spec.packageName)
+                }
                 InstalledGooglePackage(
                     spec = spec,
                     isEnabled = info.enabled,
-                    frozenByUs = spec.packageName in frozenSet
+                    frozenByUs = spec.packageName in initialFrozen && !info.enabled
                 )
             } catch (_: PackageManager.NameNotFoundException) {
+                if (spec.packageName in initialFrozen) toPrune.add(spec.packageName)
                 null
+            }
+        }
+        if (toPrune.isNotEmpty()) {
+            prefsMutex.withLock {
+                val latest = getFrozenByUsSet().toMutableSet()
+                if (latest.removeAll(toPrune)) {
+                    prefs.edit().putStringSet(KEY_FROZEN_PACKAGES, latest).commit()
+                }
             }
         }
         _packages.value = found
@@ -181,6 +203,14 @@ class ShizukuPackageManager(private val context: Context) {
         packageName: String,
         enable: Boolean,
         refreshAfter: Boolean = true
+    ): Boolean = opMutex.withLock {
+        setPackageEnabledInternal(packageName, enable, refreshAfter)
+    }
+
+    private suspend fun setPackageEnabledInternal(
+        packageName: String,
+        enable: Boolean,
+        refreshAfter: Boolean
     ): Boolean = withContext(Dispatchers.IO) {
         if (!PACKAGE_NAME_REGEX.matches(packageName)) {
             _lastLog.value = "Rejected invalid package name: $packageName"
@@ -191,8 +221,9 @@ class ShizukuPackageManager(private val context: Context) {
             refreshStatus()
             return@withContext false
         }
-        val action = if (enable) "pm enable" else "pm disable-user"
-        val result = runCatching { service.setPackageEnabled(packageName, currentUserId, enable) }.getOrElse {
+        val result = runCatching {
+            service.setPackageEnabled(packageName, currentUserId, enable)
+        }.getOrElse {
             shellService = null
             refreshStatus()
             "EXIT=-1\n${it.message}"
@@ -201,6 +232,7 @@ class ShizukuPackageManager(private val context: Context) {
         if (success) {
             updateFrozenSet(packageName, frozen = !enable)
         }
+        val action = if (enable) "pm enable" else "pm disable-user"
         _lastLog.value = "$action --user $currentUserId $packageName -> ${result.lineSequence().drop(1).firstOrNull().orEmpty()}"
         if (refreshAfter) {
             refreshInstalledPackages()
@@ -208,68 +240,74 @@ class ShizukuPackageManager(private val context: Context) {
         success
     }
 
-    suspend fun applyPreset(preset: DeGooglePreset): Int = withContext(Dispatchers.IO) {
-        if (_packages.value.isEmpty()) {
+    suspend fun applyPreset(preset: DeGooglePreset): Int = opMutex.withLock {
+        withContext(Dispatchers.IO) {
             refreshInstalledPackages()
+            val targets = GooglePackageCatalog.packagesForPreset(preset).map { it.packageName }.toSet()
+            var count = 0
+            for (pkg in _packages.value) {
+                if (pkg.spec.packageName in targets && pkg.isEnabled) {
+                    if (setPackageEnabledInternal(pkg.spec.packageName, enable = false, refreshAfter = false)) {
+                        count++
+                    }
+                }
+            }
+            refreshInstalledPackages()
+            count
         }
-        val targets = GooglePackageCatalog.packagesForPreset(preset).map { it.packageName }.toSet()
-        var count = 0
-        for (pkg in _packages.value) {
-            if (pkg.spec.packageName in targets && pkg.isEnabled) {
-                if (setPackageEnabled(pkg.spec.packageName, enable = false, refreshAfter = false)) {
+    }
+
+    suspend fun restoreAllFrozen(): Int = opMutex.withLock {
+        withContext(Dispatchers.IO) {
+            val frozenSet = getFrozenByUsSet().toList()
+            var count = 0
+            for (pkgName in frozenSet) {
+                if (setPackageEnabledInternal(pkgName, enable = true, refreshAfter = false)) {
                     count++
                 }
             }
+            refreshInstalledPackages()
+            count
         }
-        refreshInstalledPackages()
-        count
     }
 
-    suspend fun restoreAllFrozen(): Int = withContext(Dispatchers.IO) {
-        val frozenSet = getFrozenByUsSet().toList()
-        var count = 0
-        for (pkgName in frozenSet) {
-            if (setPackageEnabled(pkgName, enable = true, refreshAfter = false)) {
-                count++
+    suspend fun setWorkProfileRunning(userId: Int, running: Boolean): Boolean = opMutex.withLock {
+        withContext(Dispatchers.IO) {
+            if (userId <= 0) return@withContext false
+            val service = shellService ?: run {
+                _lastLog.value = "Shizuku shell service is not ready."
+                refreshStatus()
+                return@withContext false
             }
+            val result = runCatching { service.setWorkProfileRunning(userId, running) }.getOrElse {
+                shellService = null
+                refreshStatus()
+                "EXIT=-1\n${it.message}"
+            }
+            val success = result.startsWith("EXIT=0")
+            val action = if (running) "am start-user $userId" else "am stop-user -f $userId"
+            _lastLog.value = "$action -> ${result.lineSequence().drop(1).firstOrNull().orEmpty()}"
+            success
         }
-        refreshInstalledPackages()
-        count
     }
 
-    suspend fun setWorkProfileRunning(userId: Int, running: Boolean): Boolean = withContext(Dispatchers.IO) {
-        if (userId <= 0) return@withContext false
-        val service = shellService ?: run {
-            _lastLog.value = "Shizuku shell service is not ready."
-            refreshStatus()
-            return@withContext false
+    suspend fun removeWorkProfile(userId: Int): Boolean = opMutex.withLock {
+        withContext(Dispatchers.IO) {
+            if (userId <= 0) return@withContext false
+            val service = shellService ?: run {
+                _lastLog.value = "Shizuku shell service is not ready."
+                refreshStatus()
+                return@withContext false
+            }
+            val result = runCatching { service.removeWorkProfile(userId) }.getOrElse {
+                shellService = null
+                refreshStatus()
+                "EXIT=-1\n${it.message}"
+            }
+            val success = result.startsWith("EXIT=0")
+            _lastLog.value = "pm remove-user $userId -> ${result.lineSequence().drop(1).firstOrNull().orEmpty()}"
+            success
         }
-        val result = runCatching { service.setWorkProfileRunning(userId, running) }.getOrElse {
-            shellService = null
-            refreshStatus()
-            "EXIT=-1\n${it.message}"
-        }
-        val success = result.startsWith("EXIT=0")
-        val action = if (running) "am start-user $userId" else "am stop-user -f $userId"
-        _lastLog.value = "$action -> ${result.lineSequence().drop(1).firstOrNull().orEmpty()}"
-        success
-    }
-
-    suspend fun removeWorkProfile(userId: Int): Boolean = withContext(Dispatchers.IO) {
-        if (userId <= 0) return@withContext false
-        val service = shellService ?: run {
-            _lastLog.value = "Shizuku shell service is not ready."
-            refreshStatus()
-            return@withContext false
-        }
-        val result = runCatching { service.removeWorkProfile(userId) }.getOrElse {
-            shellService = null
-            refreshStatus()
-            "EXIT=-1\n${it.message}"
-        }
-        val success = result.startsWith("EXIT=0")
-        _lastLog.value = "pm remove-user --wait $userId -> ${result.lineSequence().drop(1).firstOrNull().orEmpty()}"
-        success
     }
 
     private fun getFrozenByUsSet(): Set<String> =

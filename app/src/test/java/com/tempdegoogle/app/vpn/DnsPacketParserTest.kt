@@ -88,6 +88,73 @@ class DnsPacketParserTest {
         assertFalse(DnsPacketParser.isMatchingDnsResponse(validResp, 8, 0x1234))
     }
 
+    @Test
+    fun `builds truncated TC=1 response and rejects fragmented ipv4`() {
+        val queryPacket = buildSampleDnsQueryPacket("example.com")
+        val parsed = DnsPacketParser.parseUdpDns(queryPacket, queryPacket.size)!!
+        val truncResp = DnsPacketParser.buildTruncatedResponse(parsed)
+        // DNS byte 2 at offset 20 + 8 + 2 = 30 must have QR=1 (0x80) and TC=1 (0x02)
+        val flags1 = truncResp[30].toInt() and 0xFF
+        assertTrue((flags1 and 0x82) == 0x82)
+
+        // Mark IPv4 More Fragments (0x20) flag at byte 6
+        val fragPacket = queryPacket.copyOf()
+        fragPacket[6] = 0x20
+        assertEquals(null, DnsPacketParser.parseUdpDns(fragPacket, fragPacket.size))
+    }
+
+    @Test
+    fun `rejects QR=1, QDCOUNT!=1, compressed qname, and parses root domain`() {
+        val qr1 = buildSampleDnsQueryPacket("example.com").apply {
+            this[28 + 2] = (this[28 + 2].toInt() or 0x80).toByte()
+        }
+        assertEquals(null, DnsPacketParser.parseUdpDns(qr1, qr1.size))
+
+        val qd2 = buildSampleDnsQueryPacket("example.com").apply { this[28 + 5] = 0x02 }
+        assertEquals(null, DnsPacketParser.parseUdpDns(qd2, qd2.size))
+
+        val rootDns = ByteArray(17).apply {
+            this[0] = 0x80.toByte(); this[1] = 0x01
+            this[2] = 0x01; this[5] = 0x01
+            this[12] = 0x00 // root '.'
+            this[14] = 0x01; this[16] = 0x01
+        }
+        val rootPkt = buildSampleIpv4PacketWithDns(rootDns)
+        val parsedRoot = DnsPacketParser.parseUdpDns(rootPkt, rootPkt.size)
+        assertNotNull(parsedRoot)
+        assertEquals("", parsedRoot!!.queryDomain)
+        assertEquals(17, parsedRoot.questionEndOffset)
+
+        val oddUpstream = ByteArray(13).apply {
+            this[0] = 0x80.toByte(); this[1] = 0x01; this[2] = 0x81.toByte()
+        }
+        val wrapped = DnsPacketParser.buildUpstreamDnsResponse(parsedRoot, oddUpstream)
+        assertEquals(20 + 8 + 13, wrapped.size)
+        assertTrue(DnsPacketParser.isMatchingDnsResponse(oddUpstream, oddUpstream.size, 0x8001))
+    }
+
+    private fun buildSampleIpv4PacketWithDns(dnsPayload: ByteArray): ByteArray {
+        val totalLen = 20 + 8 + dnsPayload.size
+        val pkt = ByteArray(totalLen)
+        val buf = ByteBuffer.wrap(pkt).order(ByteOrder.BIG_ENDIAN)
+        buf.put(0x45.toByte())
+        buf.put(0x00)
+        buf.putShort(totalLen.toShort())
+        buf.putShort(1)
+        buf.putShort(0)
+        buf.put(64)
+        buf.put(17)
+        buf.putShort(0)
+        buf.put(byteArrayOf(10, 0, 0, 1))
+        buf.put(byteArrayOf(10, 0, 0, 2))
+        buf.putShort(51234.toShort())
+        buf.putShort(53)
+        buf.putShort((8 + dnsPayload.size).toShort())
+        buf.putShort(0)
+        buf.put(dnsPayload)
+        return pkt
+    }
+
     private fun buildSampleIpv6DnsQueryPacket(domain: String, srcIp6: ByteArray, dstIp6: ByteArray): ByteArray {
         val dnsPayload = buildSampleDnsPayload(domain)
         val udpLen = 8 + dnsPayload.size

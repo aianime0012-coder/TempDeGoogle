@@ -9,6 +9,9 @@ import android.content.pm.ServiceInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.system.Os
+import android.system.OsConstants
+import android.system.StructPollfd
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.tempdegoogle.app.MainActivity
@@ -18,12 +21,14 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import java.io.FileInputStream
@@ -32,22 +37,7 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.util.concurrent.atomic.AtomicLong
-
-internal class VpnSessionTracker {
-    private val nextId = AtomicLong(0L)
-    private val activeId = AtomicLong(0L)
-
-    fun startNewSession(): Long {
-        val id = nextId.incrementAndGet()
-        activeId.set(id)
-        return id
-    }
-
-    fun isCurrent(sessionId: Long): Boolean = sessionId > 0L && activeId.get() == sessionId
-
-    fun endSessionIfCurrent(sessionId: Long): Boolean =
-        sessionId > 0L && activeId.compareAndSet(sessionId, 0L)
-}
+import kotlin.coroutines.resume
 
 enum class VpnFirewallMode(val displayName: String) {
     APP_SINKHOLE("App Firewall"),
@@ -65,24 +55,46 @@ data class VpnFirewallState(
 )
 
 /**
+ * Tracks active VPN tunnel sessions so an asynchronous stop/onDestroy from an older
+ * session cannot reset state belonging to a newer tunnel.
+ */
+internal class VpnSessionTracker {
+    private val nextId = AtomicLong(1L)
+
+    @Volatile
+    var currentSessionId: Long = 0L
+        private set
+
+    fun startNewSession(): Long {
+        val id = nextId.getAndIncrement()
+        currentSessionId = id
+        return id
+    }
+
+    fun isCurrent(sessionId: Long): Boolean = sessionId != 0L && currentSessionId == sessionId
+
+    fun endSessionIfCurrent(sessionId: Long): Boolean {
+        if (sessionId == 0L || currentSessionId != sessionId) return false
+        currentSessionId = 0L
+        return true
+    }
+}
+
+/**
  * Local no-root VPN firewall:
  * - APP_SINKHOLE: routes only selected Google packages (IPv4 + IPv6) into TUN and drops their packets.
- * - DNS_TELEMETRY_SINKHOLE: routes virtual DNS (10.0.0.2/32) for all apps, replies NXDOMAIN for Google
- *   telemetry/ads domains, and forwards other DNS queries concurrently to Quad9 (9.9.9.9).
+ * - DNS_TELEMETRY_SINKHOLE: routes virtual DNS (10.0.0.2/32 and fd00::2/128) for all apps, replies
+ *   NXDOMAIN for Google telemetry/ads domains, and forwards other DNS queries concurrently to Quad9.
  */
 class DeGoogleVpnService : VpnService() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val tunnelLock = Any()
     private var tunInterface: ParcelFileDescriptor? = null
     private var workerJob: Job? = null
-    private val dnsSemaphore = Semaphore(16)
-    private val writeLock = Any()
-
-    @Volatile
-    private var lastStartId: Int = 0
-
-    @Volatile
     private var currentSessionId: Long = 0L
+    private var lastStartId: Int = 0
+    private val writeLock = Any()
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         lastStartId = startId
@@ -96,8 +108,8 @@ class DeGoogleVpnService : VpnService() {
         val blockedPackages = intent?.getStringArrayListExtra(EXTRA_PACKAGES)?.toSet() ?: DEFAULT_FIREWALLED_PACKAGES
 
         startForegroundNotification(mode)
-        startTunnel(mode, blockedPackages)
-        return START_REDELIVER_INTENT
+        val started = startTunnel(mode, blockedPackages)
+        return if (started) START_REDELIVER_INTENT else START_NOT_STICKY
     }
 
     override fun onRevoke() {
@@ -105,95 +117,110 @@ class DeGoogleVpnService : VpnService() {
         super.onRevoke()
     }
 
-    private fun startTunnel(mode: VpnFirewallMode, blockedPackages: Set<String>) {
-        workerJob?.cancel()
-        runCatching { tunInterface?.close() }
-        tunInterface = null
+    private fun startTunnel(mode: VpnFirewallMode, blockedPackages: Set<String>): Boolean {
+        synchronized(tunnelLock) {
+            workerJob?.cancel()
+            workerJob = null
+            closeTunLocked()
 
-        val builder = Builder()
-            .setSession("TempDeGoogle Firewall")
-            .setMtu(1500)
-            .addAddress("10.0.0.1", 32)
+            val builder = Builder()
+                .setSession("TempDeGoogle Firewall")
+                .setMtu(1500)
+                .addAddress("10.0.0.1", 32)
 
-        when (mode) {
-            VpnFirewallMode.APP_SINKHOLE -> {
-                builder.addRoute("0.0.0.0", 0)
-                runCatching {
-                    builder.addAddress("fd00::1", 128)
-                    builder.addRoute("::", 0)
-                }
+            val actuallyAddedPackages = LinkedHashSet<String>()
+            when (mode) {
+                VpnFirewallMode.APP_SINKHOLE -> {
+                    builder.addRoute("0.0.0.0", 0)
+                    runCatching {
+                        builder.addAddress("fd00::1", 128)
+                        builder.addRoute("::", 0)
+                    }
 
-                var addedAny = false
-                for (pkg in blockedPackages) {
-                    if (isPackageInstalled(pkg)) {
-                        runCatching {
-                            builder.addAllowedApplication(pkg)
-                            addedAny = true
+                    for (pkg in blockedPackages) {
+                        if (isPackageInstalled(pkg)) {
+                            val ok = runCatching { builder.addAllowedApplication(pkg) }.isSuccess
+                            if (ok) actuallyAddedPackages.add(pkg)
                         }
                     }
+                    if (actuallyAddedPackages.isEmpty()) {
+                        failStartLocked(
+                            errorMessage = "None of the selected Google packages are installed on this device."
+                        )
+                        return false
+                    }
                 }
-                if (!addedAny) {
-                    stopFirewall(errorMessage = "None of the selected Google packages are installed on this device.")
-                    return
+
+                VpnFirewallMode.DNS_TELEMETRY_SINKHOLE -> {
+                    builder.addDnsServer("10.0.0.2")
+                    builder.addRoute("10.0.0.2", 32)
+                    runCatching {
+                        builder.addAddress("fd00::1", 128)
+                        builder.addDnsServer("fd00::2")
+                        builder.addRoute("fd00::2", 128)
+                    }
+                    runCatching { builder.addDisallowedApplication(packageName) }
                 }
             }
 
-            VpnFirewallMode.DNS_TELEMETRY_SINKHOLE -> {
-                builder.addDnsServer("10.0.0.2")
-                builder.addRoute("10.0.0.2", 32)
-                runCatching {
-                    builder.addAddress("fd00::1", 128)
-                    builder.addDnsServer("fd00::2")
-                    builder.addRoute("fd00::2", 128)
+            val pfd = runCatching { builder.establish() }.getOrElse { err ->
+                failStartLocked(
+                    errorMessage = "Failed to establish VPN tunnel: ${err.message ?: "Permission revoked"}"
+                )
+                return false
+            }
+            if (pfd == null) {
+                failStartLocked(
+                    errorMessage = "Could not start VPN. Check if another VPN or Always-On VPN is active."
+                )
+                return false
+            }
+
+            tunInterface = pfd
+            val sessionId = sessionTracker.startNewSession()
+            currentSessionId = sessionId
+            _state.value = VpnFirewallState(
+                isRunning = true,
+                mode = mode,
+                activePackages = actuallyAddedPackages,
+                errorMessage = null
+            )
+
+            workerJob = scope.launch {
+                if (mode == VpnFirewallMode.APP_SINKHOLE) {
+                    runAppSinkholeLoop(pfd, sessionId)
+                } else {
+                    runDnsSinkholeLoop(pfd, sessionId)
                 }
-                runCatching { builder.addDisallowedApplication(packageName) }
             }
-        }
-
-        val pfd = runCatching { builder.establish() }.getOrElse { err ->
-            stopFirewall(errorMessage = "Failed to establish VPN tunnel: ${err.message ?: "Permission revoked"}")
-            return
-        }
-        if (pfd == null) {
-            stopFirewall(errorMessage = "Could not start VPN. Check if another VPN or Always-On VPN is active.")
-            return
-        }
-
-        tunInterface = pfd
-        val sessionId = sessionTracker.startNewSession()
-        currentSessionId = sessionId
-        _state.value = VpnFirewallState(
-            isRunning = true,
-            mode = mode,
-            activePackages = if (mode == VpnFirewallMode.APP_SINKHOLE) blockedPackages else emptySet(),
-            errorMessage = null
-        )
-
-        workerJob = scope.launch {
-            if (mode == VpnFirewallMode.APP_SINKHOLE) {
-                runAppSinkholeLoop(pfd)
-            } else {
-                runDnsSinkholeLoop(pfd)
-            }
+            return true
         }
     }
 
-    private fun runAppSinkholeLoop(pfd: ParcelFileDescriptor) {
+    private suspend fun runAppSinkholeLoop(pfd: ParcelFileDescriptor, sessionId: Long) {
+        val input = FileInputStream(pfd.fileDescriptor)
         val buffer = ByteArray(32767)
+        val pollFds = arrayOf(StructPollfd().apply {
+            fd = pfd.fileDescriptor
+            events = OsConstants.POLLIN.toShort()
+        })
         var pendingCount = 0L
         var lastEmitMs = System.currentTimeMillis()
 
-        FileInputStream(pfd.fileDescriptor).use { input ->
-            while (scope.isActive) {
-                val read = runCatching { input.read(buffer) }.getOrElse { -1 }
-                if (read < 0) break
-                if (read > 0) {
-                    pendingCount++
-                    val now = System.currentTimeMillis()
-                    if (pendingCount >= 10 || now - lastEmitMs >= 300L) {
-                        val delta = pendingCount
-                        pendingCount = 0L
-                        lastEmitMs = now
+        while (currentCoroutineContext().isActive && sessionTracker.isCurrent(sessionId)) {
+            val ready = runCatching { Os.poll(pollFds, 250) }.getOrElse { -1 }
+            if (ready < 0) break
+            if (ready == 0) continue
+            val read = runCatching { input.read(buffer) }.getOrElse { -1 }
+            if (read < 0) break
+            if (read > 0) {
+                pendingCount++
+                val now = System.currentTimeMillis()
+                if (pendingCount >= 10 || now - lastEmitMs >= 300L) {
+                    val delta = pendingCount
+                    pendingCount = 0L
+                    lastEmitMs = now
+                    if (sessionTracker.isCurrent(sessionId)) {
                         _state.update { cur ->
                             cur.copy(
                                 blockedPackets = cur.blockedPackets + delta,
@@ -204,39 +231,63 @@ class DeGoogleVpnService : VpnService() {
                 }
             }
         }
-        if (pendingCount > 0) {
+        if (pendingCount > 0 && sessionTracker.isCurrent(sessionId)) {
             _state.update { cur -> cur.copy(blockedPackets = cur.blockedPackets + pendingCount) }
         }
     }
 
-    private suspend fun runDnsSinkholeLoop(pfd: ParcelFileDescriptor) = coroutineScope {
+    private suspend fun runDnsSinkholeLoop(pfd: ParcelFileDescriptor, sessionId: Long) = coroutineScope {
+        val input = FileInputStream(pfd.fileDescriptor)
+        val output = FileOutputStream(pfd.fileDescriptor)
         val buffer = ByteArray(32767)
-        val upstreamAddress = InetAddress.getByName(UPSTREAM_DNS)
+        val dnsSemaphore = Semaphore(16)
+        val upstreamIpv4 = runCatching { InetAddress.getByName(UPSTREAM_DNS) }.getOrNull()
+        val upstreamIpv6 = runCatching { InetAddress.getByName(UPSTREAM_DNS_V6) }.getOrNull()
 
-        FileInputStream(pfd.fileDescriptor).use { input ->
-            FileOutputStream(pfd.fileDescriptor).use { output ->
-                while (isActive) {
-                    val read = runCatching { input.read(buffer) }.getOrElse { -1 }
-                    if (read < 0) break
-                    if (read == 0) continue
+        val pollFds = arrayOf(StructPollfd().apply {
+            fd = pfd.fileDescriptor
+            events = OsConstants.POLLIN.toShort()
+        })
 
-                    val parsed = DnsPacketParser.parseUdpDns(buffer, read) ?: continue
-                    if (GoogleBlocklist.isBlockedDomain(parsed.queryDomain)) {
-                        val nxResponse = DnsPacketParser.buildNxDomainResponse(parsed)
-                        synchronized(writeLock) { runCatching { output.write(nxResponse) } }
-                        _state.update { cur ->
-                            cur.copy(
-                                blockedDnsQueries = cur.blockedDnsQueries + 1,
-                                lastBlockedTarget = parsed.queryDomain
-                            )
-                        }
-                    } else {
-                        launch {
-                            dnsSemaphore.withPermit {
-                                val upstreamResp = forwardDnsQuery(parsed.dnsPayload, upstreamAddress, parsed.transactionId)
-                                if (upstreamResp != null) {
-                                    val replyPacket = DnsPacketParser.buildUpstreamDnsResponse(parsed, upstreamResp)
-                                    synchronized(writeLock) { runCatching { output.write(replyPacket) } }
+        while (isActive && sessionTracker.isCurrent(sessionId)) {
+            val ready = runCatching { Os.poll(pollFds, 250) }.getOrElse { -1 }
+            if (ready < 0) break
+            if (ready == 0) continue
+            val read = runCatching { input.read(buffer) }.getOrElse { -1 }
+            if (read < 0) break
+            if (read == 0) continue
+
+            val parsed = DnsPacketParser.parseUdpDns(buffer, read) ?: continue
+            if (GoogleBlocklist.isBlockedDomain(parsed.queryDomain)) {
+                val nxResponse = DnsPacketParser.buildNxDomainResponse(parsed)
+                if (sessionTracker.isCurrent(sessionId)) {
+                    synchronized(writeLock) { runCatching { output.write(nxResponse) } }
+                    _state.update { cur ->
+                        cur.copy(
+                            blockedDnsQueries = cur.blockedDnsQueries + 1,
+                            lastBlockedTarget = parsed.queryDomain
+                        )
+                    }
+                }
+            } else {
+                launch {
+                    dnsSemaphore.withPermit {
+                        if (!isActive || !sessionTracker.isCurrent(sessionId)) return@withPermit
+                        val upstreamResp = forwardDnsQueryWithFallback(
+                            dnsPayload = parsed.dnsPayload,
+                            expectedTransactionId = parsed.transactionId,
+                            primary = upstreamIpv4,
+                            fallback = upstreamIpv6
+                        )
+                        if (upstreamResp != null && isActive && sessionTracker.isCurrent(sessionId)) {
+                            val replyPacket = if (upstreamResp.size > MAX_DNS_PAYLOAD_FOR_TUN) {
+                                DnsPacketParser.buildTruncatedResponse(parsed)
+                            } else {
+                                DnsPacketParser.buildUpstreamDnsResponse(parsed, upstreamResp)
+                            }
+                            synchronized(writeLock) {
+                                if (sessionTracker.isCurrent(sessionId)) {
+                                    runCatching { output.write(replyPacket) }
                                 }
                             }
                         }
@@ -246,26 +297,58 @@ class DeGoogleVpnService : VpnService() {
         }
     }
 
-    private fun forwardDnsQuery(
+    private suspend fun forwardDnsQueryWithFallback(
+        dnsPayload: ByteArray,
+        expectedTransactionId: Int,
+        primary: InetAddress?,
+        fallback: InetAddress?
+    ): ByteArray? {
+        if (primary != null) {
+            val resp = forwardDnsQuery(dnsPayload, primary, expectedTransactionId)
+            if (resp != null) return resp
+        }
+        if (fallback != null) {
+            return forwardDnsQuery(dnsPayload, fallback, expectedTransactionId)
+        }
+        return null
+    }
+
+    private suspend fun forwardDnsQuery(
         dnsPayload: ByteArray,
         upstreamAddress: InetAddress,
         expectedTransactionId: Int
-    ): ByteArray? {
-        return runCatching {
-            DatagramSocket().use { socket ->
-                if (!protect(socket)) return null
-                socket.soTimeout = 2500
-                socket.send(DatagramPacket(dnsPayload, dnsPayload.size, upstreamAddress, 53))
-                // Cap at 1452 bytes so IPv6+UDP (48 B) fits inside 1500-byte TUN MTU
-                val respBuf = ByteArray(1452)
-                val respPacket = DatagramPacket(respBuf, respBuf.size)
-                socket.receive(respPacket)
-                if (!DnsPacketParser.isMatchingDnsResponse(respBuf, respPacket.length, expectedTransactionId)) {
-                    return null
+    ): ByteArray? = suspendCancellableCoroutine { cont ->
+        val socket = runCatching { DatagramSocket() }.getOrNull()
+        if (socket == null) {
+            cont.resume(null)
+            return@suspendCancellableCoroutine
+        }
+        cont.invokeOnCancellation { runCatching { socket.close() } }
+
+        val result = runCatching {
+            socket.use { s ->
+                if (!protect(s)) return@runCatching null
+                val deadlineMs = System.currentTimeMillis() + 2500L
+                s.send(DatagramPacket(dnsPayload, dnsPayload.size, upstreamAddress, 53))
+                val respBuf = ByteArray(4096)
+                while (true) {
+                    val remaining = (deadlineMs - System.currentTimeMillis()).toInt()
+                    if (remaining <= 0) return@runCatching null
+                    s.soTimeout = remaining
+                    val respPacket = DatagramPacket(respBuf, respBuf.size)
+                    s.receive(respPacket)
+                    if (DnsPacketParser.isMatchingDnsResponse(respBuf, respPacket.length, expectedTransactionId)) {
+                        return@runCatching respBuf.copyOf(respPacket.length)
+                    }
                 }
-                respBuf.copyOf(respPacket.length)
+                @Suppress("UNREACHABLE_CODE")
+                null
             }
         }.getOrNull()
+
+        if (cont.isActive) {
+            cont.resume(result)
+        }
     }
 
     private fun isPackageInstalled(pkg: String): Boolean =
@@ -313,13 +396,43 @@ class DeGoogleVpnService : VpnService() {
         ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
     }
 
+    private fun closeTunLocked() {
+        val pfd = tunInterface
+        tunInterface = null
+        if (pfd != null) {
+            runCatching { pfd.close() }
+        }
+    }
+
     private fun stopFirewall(errorMessage: String? = null) {
+        synchronized(tunnelLock) {
+            stopFirewallLocked(errorMessage)
+        }
+    }
+
+    private fun failStartLocked(errorMessage: String) {
+        _state.update {
+            it.copy(
+                isRunning = false,
+                activePackages = emptySet(),
+                errorMessage = errorMessage
+            )
+        }
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        if (lastStartId > 0) {
+            stopSelfResult(lastStartId)
+        } else {
+            stopSelf()
+        }
+    }
+
+    private fun stopFirewallLocked(errorMessage: String? = null) {
         val sessionId = currentSessionId
         currentSessionId = 0L
         workerJob?.cancel()
-        runCatching { tunInterface?.close() }
-        tunInterface = null
-        if (sessionId == 0L || sessionTracker.endSessionIfCurrent(sessionId)) {
+        workerJob = null
+        closeTunLocked()
+        if (sessionTracker.endSessionIfCurrent(sessionId)) {
             _state.update {
                 it.copy(
                     isRunning = false,
@@ -337,14 +450,16 @@ class DeGoogleVpnService : VpnService() {
     }
 
     override fun onDestroy() {
-        val sessionId = currentSessionId
-        currentSessionId = 0L
-        workerJob?.cancel()
-        runCatching { tunInterface?.close() }
-        tunInterface = null
-        scope.cancel()
-        if (sessionTracker.endSessionIfCurrent(sessionId)) {
-            _state.update { it.copy(isRunning = false, activePackages = emptySet()) }
+        synchronized(tunnelLock) {
+            val sessionId = currentSessionId
+            currentSessionId = 0L
+            workerJob?.cancel()
+            workerJob = null
+            closeTunLocked()
+            scope.cancel()
+            if (sessionTracker.endSessionIfCurrent(sessionId)) {
+                _state.update { it.copy(isRunning = false, activePackages = emptySet()) }
+            }
         }
         super.onDestroy()
     }
@@ -358,6 +473,8 @@ class DeGoogleVpnService : VpnService() {
         private const val CHANNEL_ID = "tempdegoogle_vpn"
         private const val NOTIFICATION_ID = 4201
         private const val UPSTREAM_DNS = "9.9.9.9"
+        private const val UPSTREAM_DNS_V6 = "2620:fe::fe"
+        private const val MAX_DNS_PAYLOAD_FOR_TUN = 1452
 
         val DEFAULT_FIREWALLED_PACKAGES = setOf(
             "com.google.android.googlequicksearchbox",

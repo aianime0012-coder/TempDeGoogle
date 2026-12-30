@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.pm.LauncherApps
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Parcel
 import android.os.Process
 import android.os.UserHandle
 import android.os.UserManager
@@ -18,6 +19,7 @@ import kotlinx.coroutines.withContext
 data class WorkProfileStatus(
     val isProvisioningSupported: Boolean,
     val isRunningInsideWorkProfile: Boolean,
+    val isDeviceOwner: Boolean = false,
     val hasSecondaryProfileOnDevice: Boolean,
     val workProfileUserId: Int? = null,
     val isWorkProfilePaused: Boolean = false,
@@ -29,21 +31,33 @@ class WorkProfileManager(private val context: Context) {
 
     private val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
     private val userManager = context.getSystemService(Context.USER_SERVICE) as UserManager
+    private val launcherApps = context.getSystemService(Context.LAUNCHER_APPS_SERVICE) as? LauncherApps
     private val adminComponent = ComponentName(context, DeGoogleDeviceAdminReceiver::class.java)
 
-    fun getStatus(): WorkProfileStatus {
+    private fun isInsideManagedWorkProfile(): Boolean {
+        val userId = Process.myUid() / 100000
+        if (userId <= 0 || !dpm.isProfileOwnerApp(context.packageName)) return false
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching { userManager.isManagedProfile }.getOrDefault(true)
+        } else {
+            true
+        }
+    }
+
+    suspend fun getStatus(): WorkProfileStatus = withContext(Dispatchers.IO) {
         val supported = context.packageManager.hasSystemFeature(PackageManager.FEATURE_MANAGED_USERS)
-        val isProfileOwner = dpm.isProfileOwnerApp(context.packageName)
-        val currentUser = Process.myUserHandle()
-        val workUser = userManager.userProfiles.firstOrNull { it != currentUser }
+        val isProfileOwner = isInsideManagedWorkProfile()
+        val isDeviceOwnerOrAdmin = dpm.isDeviceOwnerApp(context.packageName) || dpm.isAdminActive(adminComponent)
+        val workUser = findManagedWorkProfile()
         val hasSecondary = workUser != null
         val workUserId = workUser?.let { parseUserId(it) }
+
         val isPaused = if (workUser != null && !isProfileOwner) {
-            runCatching {
-                val quiet = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && userManager.isQuietModeEnabled(workUser)
-                val stopped = !userManager.isUserRunning(workUser)
-                quiet || stopped
-            }.getOrDefault(false)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                runCatching { userManager.isQuietModeEnabled(workUser) }.getOrDefault(false)
+            } else {
+                false
+            }
         } else {
             false
         }
@@ -65,9 +79,10 @@ class WorkProfileManager(private val context: Context) {
             }
         }
 
-        return WorkProfileStatus(
+        WorkProfileStatus(
             isProvisioningSupported = supported,
             isRunningInsideWorkProfile = isProfileOwner,
+            isDeviceOwner = isDeviceOwnerOrAdmin && !isProfileOwner,
             hasSecondaryProfileOnDevice = hasSecondary,
             workProfileUserId = workUserId,
             isWorkProfilePaused = isPaused,
@@ -76,10 +91,33 @@ class WorkProfileManager(private val context: Context) {
         )
     }
 
+    /**
+     * Finds the managed work profile where TempDeGoogle is installed, avoiding
+     * misidentifying Clone or Private Space profiles on Android 14-15.
+     */
+    private fun findManagedWorkProfile(): UserHandle? {
+        val currentUser = Process.myUserHandle()
+        val candidates = userManager.userProfiles.filter { it != currentUser }
+        if (candidates.isEmpty()) return null
+        val la = launcherApps ?: return candidates.firstOrNull()
+        return candidates.firstOrNull { user ->
+            runCatching {
+                la.getActivityList(context.packageName, user).isNotEmpty()
+            }.getOrDefault(false)
+        }
+    }
+
     private fun parseUserId(handle: UserHandle): Int? {
-        val fromText = Regex("\\d+").find(handle.toString())?.value?.toIntOrNull()
-        val id = fromText ?: handle.hashCode()
-        return id.takeIf { it > 0 }
+        val parcel = Parcel.obtain()
+        return try {
+            handle.writeToParcel(parcel, 0)
+            parcel.setDataPosition(0)
+            parcel.readInt().takeIf { it > 0 }
+        } catch (_: Exception) {
+            Regex("\\d+").find(handle.toString())?.value?.toIntOrNull()?.takeIf { it > 0 }
+        } finally {
+            parcel.recycle()
+        }
     }
 
     fun createProvisionIntent(): Intent {
@@ -95,7 +133,7 @@ class WorkProfileManager(private val context: Context) {
     }
 
     suspend fun setGoogleAppsHidden(hide: Boolean): Int = withContext(Dispatchers.IO) {
-        if (!dpm.isProfileOwnerApp(context.packageName)) return@withContext 0
+        if (!isInsideManagedWorkProfile()) return@withContext 0
         var changed = 0
         for (spec in GooglePackageCatalog.packages) {
             val ok = runCatching {
@@ -107,7 +145,7 @@ class WorkProfileManager(private val context: Context) {
     }
 
     fun setCrossProfileIsolation(isolated: Boolean): Boolean {
-        if (!dpm.isProfileOwnerApp(context.packageName)) return false
+        if (!isInsideManagedWorkProfile()) return false
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             runCatching {
                 if (isolated) {
@@ -123,28 +161,40 @@ class WorkProfileManager(private val context: Context) {
     }
 
     fun openInWorkProfile(): Boolean {
-        val launcherApps = context.getSystemService(Context.LAUNCHER_APPS_SERVICE) as? LauncherApps
-            ?: return false
-        val currentUser = Process.myUserHandle()
-        val workUser = userManager.userProfiles.firstOrNull { it != currentUser } ?: return false
+        val la = launcherApps ?: return false
+        val workUser = findManagedWorkProfile() ?: return false
         val component = ComponentName(context.packageName, MainActivity::class.java.name)
         return runCatching {
-            launcherApps.startMainActivity(component, workUser, null, null)
+            la.startMainActivity(component, workUser, null, null)
             true
         }.getOrDefault(false)
     }
 
     @Suppress("DEPRECATION")
+    suspend fun clearDeviceOwner(): Boolean = withContext(Dispatchers.IO) {
+        val isDo = dpm.isDeviceOwnerApp(context.packageName)
+        val isAdmin = dpm.isAdminActive(adminComponent)
+        if (!isDo && !isAdmin) return@withContext false
+
+        runCatching {
+            if (isDo) {
+                dpm.clearDeviceOwnerApp(context.packageName)
+            }
+            if (dpm.isAdminActive(adminComponent)) {
+                dpm.removeActiveAdmin(adminComponent)
+            }
+            !dpm.isDeviceOwnerApp(context.packageName) && !dpm.isAdminActive(adminComponent)
+        }.getOrDefault(false)
+    }
+
+    @Suppress("DEPRECATION")
     fun wipeWorkProfile(): Boolean {
-        if (!dpm.isProfileOwnerApp(context.packageName) || dpm.isDeviceOwnerApp(context.packageName)) {
+        if (!isInsideManagedWorkProfile() || dpm.isDeviceOwnerApp(context.packageName)) {
             return false
         }
+        // Profile Owners always call wipeData(0) to remove a Managed Work Profile (wipeDevice requires Device Owner)
         return runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                dpm.wipeDevice(0)
-            } else {
-                dpm.wipeData(0)
-            }
+            dpm.wipeData(0)
             true
         }.getOrDefault(false)
     }

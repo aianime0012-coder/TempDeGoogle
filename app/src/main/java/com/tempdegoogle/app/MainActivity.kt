@@ -33,17 +33,12 @@ class MainActivity : ComponentActivity() {
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        if (result.resultCode == RESULT_OK) {
-            viewModel.startVpnFirewall()
-        } else {
-            viewModel.showBanner("VPN permission denied or blocked by another Always-On VPN.")
-        }
+        viewModel.onVpnPermissionResult(granted = result.resultCode == RESULT_OK)
     }
 
     private val workProfileLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        viewModel.refreshAll()
         if (result.resultCode != RESULT_OK) {
             viewModel.showBanner("Work Profile setup was cancelled or is unsupported on this ROM.")
         }
@@ -54,6 +49,7 @@ class MainActivity : ComponentActivity() {
     ) { /* Best-effort for Android 13+ FGS notification */ }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -92,11 +88,13 @@ class MainActivity : ComponentActivity() {
 
             TempDeGoogleTheme(themeMode = themeMode) {
                 LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
-                    viewModel.refreshAll(rescanTrackers = true)
+                    viewModel.refreshAll(rescanTrackers = false)
                 }
                 TempDeGoogleAppScreen(
                     viewModel = viewModel,
-                    onRequestVpnAndStart = { requestVpnAndStart() },
+                    onRequestVpnAndStart = { activateShizukuAfterGrant ->
+                        requestVpnAndStart(activateShizukuAfterGrant)
+                    },
                     onLaunchWorkProfileProvisioning = {
                         val intent = viewModel.createProvisionWorkProfileIntent()
                         if (intent.resolveActivity(packageManager) != null) {
@@ -112,17 +110,26 @@ class MainActivity : ComponentActivity() {
                         }
                         runCatching { startActivity(intent) }
                             .onFailure { viewModel.showBanner("Could not open Android App Settings.") }
+                    },
+                    onOpenUrl = { url ->
+                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                        runCatching { startActivity(intent) }
+                            .onFailure { viewModel.showBanner("No browser app found to open link.") }
                     }
                 )
             }
         }
     }
 
-    private fun requestVpnAndStart(): Boolean {
+    private fun requestVpnAndStart(activateShizukuAfterGrant: Boolean): Boolean {
         val prepareIntent = runCatching { VpnService.prepare(this) }.getOrNull()
         return if (prepareIntent != null) {
-            runCatching { vpnPermissionLauncher.launch(prepareIntent) }
-                .onFailure { viewModel.showBanner("Failed to open system VPN permission dialog.") }
+            viewModel.setPendingShizukuAfterVpnGrant(activateShizukuAfterGrant)
+            val launched = runCatching { vpnPermissionLauncher.launch(prepareIntent) }.isSuccess
+            if (!launched) {
+                viewModel.setPendingShizukuAfterVpnGrant(false)
+                viewModel.showBanner("Failed to open system VPN permission dialog.")
+            }
             false
         } else {
             viewModel.startVpnFirewall()

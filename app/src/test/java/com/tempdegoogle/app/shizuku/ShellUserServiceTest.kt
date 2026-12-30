@@ -38,7 +38,11 @@ class ShellUserServiceTest {
         )
         assertEquals(
             listOf("pm", "remove-user", "--wait", "10"),
-            ShellUserService.buildRemoveWorkProfileArgs(userId = 10)
+            ShellUserService.buildRemoveWorkProfileArgs(userId = 10, sdkInt = 30)
+        )
+        assertEquals(
+            listOf("pm", "remove-user", "10"),
+            ShellUserService.buildRemoveWorkProfileArgs(userId = 10, sdkInt = 29)
         )
 
         // Never allow stopping or removing primary user 0 or negative IDs
@@ -46,5 +50,24 @@ class ShellUserServiceTest {
         assertNull(ShellUserService.buildWorkProfileRunningArgs(userId = -1, running = true))
         assertNull(ShellUserService.buildRemoveWorkProfileArgs(userId = 0))
         assertNull(ShellUserService.buildRemoveWorkProfileArgs(userId = -5))
+    }
+
+    @Test
+    fun buildPmArgs_handlesAllowedCharsAndRejectsShellMetacharacters() {
+        assertEquals(
+            listOf("pm", "enable", "--user", "0", "com.example.app_1"),
+            ShellUserService.buildPmCommandArgs("com.example.app_1", userId = 0, enable = true)
+        )
+        for (bad in listOf("com.foo bar", "com.foo-bar", "com/foo", "com.foo|id", "com.foo`id`", " com.foo")) {
+            assertNull("Expected null for $bad", ShellUserService.buildPmCommandArgs(bad, userId = 0, enable = false))
+        }
+    }
+
+    @Test
+    fun buildRemoveArgs_handlesApi34() {
+        assertEquals(
+            listOf("pm", "remove-user", "--wait", "10"),
+            ShellUserService.buildRemoveWorkProfileArgs(userId = 10, sdkInt = 34)
+        )
     }
 }

@@ -28,4 +28,15 @@ class GooglePackageCatalogTest {
         assertTrue(strictPackages.any { it.packageName == "com.google.android.gms" })
         assertTrue(strictPackages.any { it.packageName == "com.android.vending" })
     }
+
+    @Test
+    fun `balanced preset includes apps and telemetry but excludes core gms and has no duplicates`() {
+        val balanced = GooglePackageCatalog.packagesForPreset(DeGooglePreset.BALANCED)
+        assertTrue(balanced.any { it.tier == DeGoogleTier.TELEMETRY })
+        assertTrue(balanced.any { it.tier == DeGoogleTier.USER_APPS })
+        assertFalse(balanced.any { it.tier == DeGoogleTier.CORE_SERVICES })
+
+        val names = GooglePackageCatalog.packages.map { it.packageName }
+        assertTrue(names.size == names.toSet().size)
+    }
 }

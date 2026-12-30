@@ -17,7 +17,7 @@ data class ParsedDnsUdpPacket(
 )
 
 /**
- * Pure-Kotlin IPv4/IPv6 + UDP + DNS packet parser and response builder for the local VPN DNS sinkhole.
+ * Pure-Kotlin IPv4 + IPv6 + UDP + DNS packet parser and response builder for the local VPN DNS sinkhole.
  */
 object DnsPacketParser {
 
@@ -29,7 +29,7 @@ object DnsPacketParser {
     }
 
     fun parseUdpDns(packet: ByteArray, length: Int): ParsedDnsUdpPacket? {
-        if (length < 1) return null
+        if (length < 1 || length > packet.size) return null
         return when ((packet[0].toInt() ushr 4) and 0x0F) {
             4 -> parseIpv4UdpDns(packet, length)
             6 -> parseIpv6UdpDns(packet, length)
@@ -38,32 +38,42 @@ object DnsPacketParser {
     }
 
     fun parseIpv4UdpDns(packet: ByteArray, length: Int): ParsedDnsUdpPacket? {
-        if (length < 28) return null
+        if (length < 28 || length > packet.size) return null
         val version = (packet[0].toInt() ushr 4) and 0x0F
         if (version != 4) return null
 
         val ipHeaderLen = (packet[0].toInt() and 0x0F) * 4
         if (ipHeaderLen < 20 || length < ipHeaderLen + 8 + 12) return null
 
+        val totalLen = ((packet[2].toInt() and 0xFF) shl 8) or (packet[3].toInt() and 0xFF)
+        if (totalLen < ipHeaderLen + 8 + 12 || totalLen > length) return null
+
+        // Reject fragmented IPv4 packets (MF flag or non-zero fragment offset)
+        val fragFlagsAndOffset = ((packet[6].toInt() and 0x3F) shl 8) or (packet[7].toInt() and 0xFF)
+        if (fragFlagsAndOffset != 0) return null
+
         val protocol = packet[9].toInt() and 0xFF
         if (protocol != 17) return null // UDP only
 
         val srcIp = packet.copyOfRange(12, 16)
         val dstIp = packet.copyOfRange(16, 20)
-        return parseUdpPayload(4, ipHeaderLen, srcIp, dstIp, packet, length)
+        return parseUdpPayload(4, ipHeaderLen, srcIp, dstIp, packet, totalLen)
     }
 
     fun parseIpv6UdpDns(packet: ByteArray, length: Int): ParsedDnsUdpPacket? {
-        if (length < 40 + 8 + 12) return null
+        if (length < 40 + 8 + 12 || length > packet.size) return null
         val version = (packet[0].toInt() ushr 4) and 0x0F
         if (version != 6) return null
+
+        val payloadLen = ((packet[4].toInt() and 0xFF) shl 8) or (packet[5].toInt() and 0xFF)
+        if (payloadLen < 8 + 12 || 40 + payloadLen > length) return null
 
         val nextHeader = packet[6].toInt() and 0xFF
         if (nextHeader != 17) return null // UDP only (no extension headers)
 
         val srcIp = packet.copyOfRange(8, 24)
         val dstIp = packet.copyOfRange(24, 40)
-        return parseUdpPayload(6, 40, srcIp, dstIp, packet, length)
+        return parseUdpPayload(6, 40, srcIp, dstIp, packet, 40 + payloadLen)
     }
 
     private fun parseUdpPayload(
@@ -83,9 +93,15 @@ object DnsPacketParser {
         if (dstPort != 53 || udpLen < 8 + 12 || ipHeaderLen + udpLen > length) return null
 
         val dnsPayload = packet.copyOfRange(ipHeaderLen + 8, ipHeaderLen + udpLen)
+        // Must be a standard query (QR=0) with QDCOUNT == 1
+        if ((dnsPayload[2].toInt() and 0x80) != 0) return null
+        val qdCount = ((dnsPayload[4].toInt() and 0xFF) shl 8) or (dnsPayload[5].toInt() and 0xFF)
+        if (qdCount != 1) return null
+
         val txId = ((dnsPayload[0].toInt() and 0xFF) shl 8) or (dnsPayload[1].toInt() and 0xFF)
         val qnameResult = parseQName(dnsPayload, 12) ?: return null
-        val questionEndOffset = (qnameResult.second + 4).coerceAtMost(dnsPayload.size)
+        val questionEndOffset = qnameResult.second + 4
+        if (questionEndOffset > dnsPayload.size) return null
 
         return ParsedDnsUdpPacket(
             ipVersion = ipVersion,
@@ -102,32 +118,47 @@ object DnsPacketParser {
     }
 
     fun buildNxDomainResponse(query: ParsedDnsUdpPacket): ByteArray {
-        // Truncate any EDNS0 OPT / Additional section bytes when zeroing AN/NS/AR counts
         val truncatedLen = query.questionEndOffset.coerceAtLeast(12).coerceAtMost(query.dnsPayload.size)
         val dnsResp = query.dnsPayload.copyOf(truncatedLen)
         if (dnsResp.size >= 12) {
-            // QR=1, keep RD/Opcode
-            dnsResp[2] = (dnsResp[2].toInt() or 0x80).toByte()
-            // RA=1, Z=0, RCODE=3 (NXDOMAIN)
-            dnsResp[3] = ((dnsResp[3].toInt() and 0x70) or 0x83).toByte()
-            // Zero out ANCOUNT, NSCOUNT, ARCOUNT
+            // QR=1, keep Opcode & RD
+            dnsResp[2] = ((dnsResp[2].toInt() and 0x79) or 0x80).toByte()
+            // RA=1, Z=0, AD=0, keep CD (0x10), RCODE=3 (NXDOMAIN)
+            dnsResp[3] = ((dnsResp[3].toInt() and 0x10) or 0x83).toByte()
+            // QDCOUNT = 1, zero out ANCOUNT, NSCOUNT, ARCOUNT
+            dnsResp[4] = 0
+            dnsResp[5] = 1
             for (i in 6 until 12) dnsResp[i] = 0
         }
-        return wrapResponse(query, dnsResp)
+        return wrapUdpResponse(query, dnsResp)
+    }
+
+    fun buildTruncatedResponse(query: ParsedDnsUdpPacket): ByteArray {
+        val truncatedLen = query.questionEndOffset.coerceAtLeast(12).coerceAtMost(query.dnsPayload.size)
+        val dnsResp = query.dnsPayload.copyOf(truncatedLen)
+        if (dnsResp.size >= 12) {
+            // QR=1, TC=1 (0x02) so client retries over TCP or handles truncation cleanly
+            dnsResp[2] = ((dnsResp[2].toInt() and 0x79) or 0x82).toByte()
+            dnsResp[3] = ((dnsResp[3].toInt() and 0x10) or 0x80).toByte()
+            dnsResp[4] = 0
+            dnsResp[5] = 1
+            for (i in 6 until 12) dnsResp[i] = 0
+        }
+        return wrapUdpResponse(query, dnsResp)
     }
 
     fun buildUpstreamDnsResponse(query: ParsedDnsUdpPacket, upstreamDnsPayload: ByteArray): ByteArray {
-        return wrapResponse(query, upstreamDnsPayload)
+        return wrapUdpResponse(query, upstreamDnsPayload)
     }
 
-    private fun wrapResponse(query: ParsedDnsUdpPacket, payload: ByteArray): ByteArray {
+    private fun wrapUdpResponse(query: ParsedDnsUdpPacket, dnsPayload: ByteArray): ByteArray {
         return if (query.ipVersion == 6) {
             wrapIpv6Udp(
                 srcIp = query.destIp,
                 dstIp = query.sourceIp,
                 srcPort = query.destPort,
                 dstPort = query.sourcePort,
-                payload = payload
+                payload = dnsPayload
             )
         } else {
             wrapIpv4Udp(
@@ -135,7 +166,7 @@ object DnsPacketParser {
                 dstIp = query.sourceIp,
                 srcPort = query.destPort,
                 dstPort = query.sourcePort,
-                payload = payload
+                payload = dnsPayload
             )
         }
     }
@@ -143,16 +174,21 @@ object DnsPacketParser {
     private fun parseQName(dns: ByteArray, startOffset: Int): Pair<String, Int>? {
         val labels = mutableListOf<String>()
         var idx = startOffset
+        var terminated = false
         while (idx < dns.size) {
             val len = dns[idx].toInt() and 0xFF
             idx++
-            if (len == 0) break
-            if ((len and 0xC0) == 0xC0) return null
+            if (len == 0) {
+                terminated = true
+                break
+            }
+            if ((len and 0xC0) != 0) return null // Reject compressed/reserved label types
             if (idx + len > dns.size) return null
             labels.add(String(dns, idx, len, Charsets.US_ASCII))
             idx += len
         }
-        return if (labels.isEmpty()) null else labels.joinToString(".") to idx
+        if (!terminated) return null
+        return labels.joinToString(".") to idx
     }
 
     private fun wrapIpv4Udp(
@@ -189,6 +225,10 @@ object DnsPacketParser {
         buf.putShort(0)
         buf.put(payload)
 
+        val udpChecksum = ipv4UdpChecksum(srcIp, dstIp, packet, ipHeaderLen, udpLen)
+        packet[ipHeaderLen + 6] = ((udpChecksum ushr 8) and 0xFF).toByte()
+        packet[ipHeaderLen + 7] = (udpChecksum and 0xFF).toByte()
+
         return packet
     }
 
@@ -201,12 +241,13 @@ object DnsPacketParser {
     ): ByteArray {
         val ipHeaderLen = 40
         val udpLen = 8 + payload.size
-        val packet = ByteArray(ipHeaderLen + udpLen)
+        val totalLen = ipHeaderLen + udpLen
+        val packet = ByteArray(totalLen)
         val buf = ByteBuffer.wrap(packet).order(ByteOrder.BIG_ENDIAN)
 
-        buf.putInt(0x60000000) // Version 6, Traffic Class 0, Flow Label 0
+        buf.putInt(0x60000000)
         buf.putShort(udpLen.toShort())
-        buf.put(17) // Next Header = UDP
+        buf.put(17) // Next Header: UDP
         buf.put(64) // Hop Limit
         buf.put(srcIp)
         buf.put(dstIp)
@@ -217,45 +258,11 @@ object DnsPacketParser {
         buf.putShort(0)
         buf.put(payload)
 
-        val checksum = ipv6UdpChecksum(srcIp, dstIp, udpLen, packet, ipHeaderLen)
-        packet[ipHeaderLen + 6] = ((checksum ushr 8) and 0xFF).toByte()
-        packet[ipHeaderLen + 7] = (checksum and 0xFF).toByte()
+        val udpChecksum = ipv6UdpChecksum(srcIp, dstIp, packet, ipHeaderLen, udpLen)
+        packet[ipHeaderLen + 6] = ((udpChecksum ushr 8) and 0xFF).toByte()
+        packet[ipHeaderLen + 7] = (udpChecksum and 0xFF).toByte()
 
         return packet
-    }
-
-    private fun ipv6UdpChecksum(
-        srcIp: ByteArray,
-        dstIp: ByteArray,
-        udpLen: Int,
-        packet: ByteArray,
-        udpOffset: Int
-    ): Int {
-        var sum = 0
-        fun addBytes(bytes: ByteArray, start: Int, len: Int) {
-            var i = 0
-            while (i + 1 < len) {
-                sum += ((bytes[start + i].toInt() and 0xFF) shl 8) or (bytes[start + i + 1].toInt() and 0xFF)
-                sum = (sum and 0xFFFF) + (sum ushr 16)
-                i += 2
-            }
-            if (i < len) {
-                sum += (bytes[start + i].toInt() and 0xFF) shl 8
-                sum = (sum and 0xFFFF) + (sum ushr 16)
-            }
-        }
-        addBytes(srcIp, 0, 16)
-        addBytes(dstIp, 0, 16)
-        sum += (udpLen ushr 16) and 0xFFFF
-        sum = (sum and 0xFFFF) + (sum ushr 16)
-        sum += udpLen and 0xFFFF
-        sum = (sum and 0xFFFF) + (sum ushr 16)
-        sum += 17 // Next Header = UDP
-        sum = (sum and 0xFFFF) + (sum ushr 16)
-        addBytes(packet, udpOffset, udpLen)
-        sum = (sum and 0xFFFF) + (sum ushr 16)
-        val inv = sum.inv() and 0xFFFF
-        return if (inv == 0) 0xFFFF else inv
     }
 
     private fun ipv4Checksum(buf: ByteArray, length: Int): Int {
@@ -270,5 +277,70 @@ object DnsPacketParser {
             i += 2
         }
         return sum.inv() and 0xFFFF
+    }
+
+    private fun ipv4UdpChecksum(
+        srcIp: ByteArray,
+        dstIp: ByteArray,
+        packet: ByteArray,
+        udpOffset: Int,
+        udpLen: Int
+    ): Int {
+        var sum = 0
+        sum += ((srcIp[0].toInt() and 0xFF) shl 8) or (srcIp[1].toInt() and 0xFF)
+        sum += ((srcIp[2].toInt() and 0xFF) shl 8) or (srcIp[3].toInt() and 0xFF)
+        sum += ((dstIp[0].toInt() and 0xFF) shl 8) or (dstIp[1].toInt() and 0xFF)
+        sum += ((dstIp[2].toInt() and 0xFF) shl 8) or (dstIp[3].toInt() and 0xFF)
+        sum += 17
+        sum += udpLen
+
+        var i = 0
+        while (i + 1 < udpLen) {
+            val word = ((packet[udpOffset + i].toInt() and 0xFF) shl 8) or
+                (packet[udpOffset + i + 1].toInt() and 0xFF)
+            sum += word
+            i += 2
+        }
+        if (i < udpLen) {
+            sum += (packet[udpOffset + i].toInt() and 0xFF) shl 8
+        }
+        while ((sum ushr 16) != 0) {
+            sum = (sum and 0xFFFF) + (sum ushr 16)
+        }
+        val result = sum.inv() and 0xFFFF
+        return if (result == 0) 0xFFFF else result
+    }
+
+    private fun ipv6UdpChecksum(
+        srcIp: ByteArray,
+        dstIp: ByteArray,
+        packet: ByteArray,
+        udpOffset: Int,
+        udpLen: Int
+    ): Int {
+        var sum = 0
+        for (i in 0 until 16 step 2) {
+            sum += ((srcIp[i].toInt() and 0xFF) shl 8) or (srcIp[i + 1].toInt() and 0xFF)
+            sum += ((dstIp[i].toInt() and 0xFF) shl 8) or (dstIp[i + 1].toInt() and 0xFF)
+        }
+        sum += udpLen
+        sum += 17 // Next Header: UDP
+
+        var i = 0
+        while (i + 1 < udpLen) {
+            val word = ((packet[udpOffset + i].toInt() and 0xFF) shl 8) or
+                (packet[udpOffset + i + 1].toInt() and 0xFF)
+            sum += word
+            i += 2
+        }
+        if (i < udpLen) {
+            sum += (packet[udpOffset + i].toInt() and 0xFF) shl 8
+        }
+
+        while ((sum ushr 16) != 0) {
+            sum = (sum and 0xFFFF) + (sum ushr 16)
+        }
+        val result = sum.inv() and 0xFFFF
+        return if (result == 0) 0xFFFF else result
     }
 }

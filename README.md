@@ -44,3 +44,7 @@ ShizuStore indexes apps from **[awesome-shizuku](https://github.com/timschneeb/a
 2. *(Optional, for signed releases)* Add repository secrets `KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, and `KEY_PASSWORD`.
 3. Push a tag such as `v1.0.0` (`git tag v1.0.0 && git push origin v1.0.0`) so `.github/workflows/release.yml` publishes the release APK.
 4. Open a Pull Request on `https://github.com/timschneeb/awesome-shizuku` adding your GitHub repository.
+
+## Support
+
+If TempDeGoogle is helpful to you, you can support ongoing development and testing on [Buy Me a Coffee](https://buymeacoffee.com/aianimecoder).

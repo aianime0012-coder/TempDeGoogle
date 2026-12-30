@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -27,12 +28,15 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.BrightnessAuto
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.GppGood
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.LocalCafe
 import androidx.compose.material.icons.filled.PrivacyTip
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -69,6 +73,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -77,11 +82,15 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.tempdegoogle.app.BuildConfig
 import com.tempdegoogle.app.R
 import com.tempdegoogle.app.privacy.AppPrivacyReport
 import com.tempdegoogle.app.privacy.RiskLevel
@@ -98,11 +107,12 @@ import com.tempdegoogle.app.workprofile.WorkProfileStatus
 @Composable
 fun TempDeGoogleAppScreen(
     viewModel: DeGoogleViewModel,
-    onRequestVpnAndStart: () -> Boolean,
+    onRequestVpnAndStart: (Boolean) -> Boolean,
     onLaunchWorkProfileProvisioning: () -> Unit,
-    onOpenAppSettings: (String) -> Unit
+    onOpenAppSettings: (String) -> Unit,
+    onOpenUrl: (String) -> Unit
 ) {
-    var selectedTab by remember { mutableIntStateOf(0) }
+    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     val snackbarHostState = remember { SnackbarHostState() }
 
     val shizukuStatus by viewModel.shizukuStatus.collectAsStateWithLifecycle()
@@ -117,23 +127,32 @@ fun TempDeGoogleAppScreen(
     val isScanningTrackers by viewModel.isScanningTrackers.collectAsStateWithLifecycle()
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
     val busyPackage by viewModel.busyPackage.collectAsStateWithLifecycle()
-    val bannerMessage by viewModel.bannerMessage.collectAsStateWithLifecycle()
     val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
+    val trackersQuery by viewModel.trackersQuery.collectAsStateWithLifecycle()
+    val trackersFilterMode by viewModel.trackersFilterMode.collectAsStateWithLifecycle()
+    val shizukuQuery by viewModel.shizukuQuery.collectAsStateWithLifecycle()
+    val shizukuTier by viewModel.shizukuTier.collectAsStateWithLifecycle()
+    val expandedTrackerPkg by viewModel.expandedTrackerPkg.collectAsStateWithLifecycle()
 
     var showStrictConfirm by remember { mutableStateOf(false) }
     var strictConfirmAlsoStartsVpn by remember { mutableStateOf(false) }
     var showWipeConfirm by remember { mutableStateOf(false) }
+    var showClearDeviceOwnerConfirm by remember { mutableStateOf(false) }
+    var showAboutDialog by remember { mutableStateOf(false) }
 
-    LaunchedEffect(bannerMessage) {
-        bannerMessage?.let {
-            snackbarHostState.showSnackbar(it)
-            viewModel.clearBanner()
+    LaunchedEffect(Unit) {
+        viewModel.bannerEvents.collect { msg ->
+            snackbarHostState.currentSnackbarData?.dismiss()
+            snackbarHostState.showSnackbar(msg)
         }
     }
 
     if (showStrictConfirm) {
         AlertDialog(
-            onDismissRequest = { showStrictConfirm = false },
+            onDismissRequest = {
+                showStrictConfirm = false
+                strictConfirmAlsoStartsVpn = false
+            },
             icon = { Icon(Icons.Default.WarningAmber, contentDescription = null, tint = MaterialTheme.colorScheme.tertiary) },
             title = { Text("Freeze Core Google Services?") },
             text = {
@@ -148,9 +167,12 @@ fun TempDeGoogleAppScreen(
                     showStrictConfirm = false
                     strictConfirmAlsoStartsVpn = false
                     if (startVpn && !vpnState.isRunning) {
-                        onRequestVpnAndStart()
+                        if (onRequestVpnAndStart(true)) {
+                            viewModel.applySelectedPreset()
+                        }
+                    } else {
+                        viewModel.applySelectedPreset()
                     }
-                    viewModel.applySelectedPreset()
                 }) { Text("Freeze Anyway") }
             },
             dismissButton = {
@@ -172,7 +194,10 @@ fun TempDeGoogleAppScreen(
             },
             confirmButton = {
                 Button(
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    ),
                     onClick = {
                         showWipeConfirm = false
                         viewModel.wipeWorkProfile()
@@ -181,6 +206,75 @@ fun TempDeGoogleAppScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showWipeConfirm = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showClearDeviceOwnerConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearDeviceOwnerConfirm = false },
+            icon = { Icon(Icons.Default.WarningAmber, contentDescription = null, tint = MaterialTheme.colorScheme.tertiary) },
+            title = { Text("Clear Device Owner Status?") },
+            text = {
+                Text(
+                    "This revokes TempDeGoogle's Device Owner and Device Admin privileges on this user so you can uninstall the app normally without a factory reset."
+                )
+            },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    ),
+                    onClick = {
+                        showClearDeviceOwnerConfirm = false
+                        viewModel.clearDeviceOwner()
+                    }
+                ) { Text("Clear Device Owner") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearDeviceOwnerConfirm = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showAboutDialog) {
+        AlertDialog(
+            onDismissRequest = { showAboutDialog = false },
+            icon = { Icon(Icons.Default.Info, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
+            title = { Text("About TempDeGoogle") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Version ${BuildConfig.VERSION_NAME} • MIT License\n" +
+                            "Open-source, no-root reversible privacy sandbox. External links open in your browser with zero tracking.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            showAboutDialog = false
+                            onOpenUrl("https://github.com/aianime0012-coder/TempDeGoogle")
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.Code, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Text("  GitHub (Source & Issues)", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Button(
+                        onClick = {
+                            showAboutDialog = false
+                            onOpenUrl("https://buymeacoffee.com/aianimecoder")
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.LocalCafe, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Text("  Buy Me a Coffee", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showAboutDialog = false }) { Text("Close") }
             }
         )
     }
@@ -198,26 +292,37 @@ fun TempDeGoogleAppScreen(
                                 modifier = Modifier
                                     .size(36.dp)
                                     .clip(RoundedCornerShape(10.dp))
-                                    .background(Color(0xFF0E2920)),
+                                    .background(MaterialTheme.colorScheme.primaryContainer),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Image(
                                     painter = painterResource(id = R.drawable.ic_launcher_foreground),
-                                    contentDescription = "TempDeGoogle Logo",
+                                    contentDescription = null,
                                     modifier = Modifier.size(38.dp)
                                 )
                             }
                             Column {
-                                Text("TempDeGoogle", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    "TempDeGoogle",
+                                    fontWeight = FontWeight.Bold,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                                 Text(
                                     "Reversible Privacy Sandbox",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
                     },
                     actions = {
+                        IconButton(onClick = { showAboutDialog = true }) {
+                            Icon(Icons.Default.Info, contentDescription = "About & Support")
+                        }
                         IconButton(onClick = { viewModel.cycleThemeMode() }) {
                             Icon(
                                 imageVector = when (themeMode) {
@@ -279,6 +384,7 @@ fun TempDeGoogleAppScreen(
         val modifier = Modifier
             .fillMaxSize()
             .padding(padding)
+            .imePadding()
             .padding(horizontal = 16.dp)
 
         when (selectedTab) {
@@ -296,10 +402,8 @@ fun TempDeGoogleAppScreen(
                         strictConfirmAlsoStartsVpn = true
                         showStrictConfirm = true
                     } else {
-                        val vpnStarted = if (!vpnState.isRunning) onRequestVpnAndStart() else true
-                        if (vpnStarted) {
-                            viewModel.notifyActivateWithShizukuState(vpnStarted = true)
-                        }
+                        val vpnStarted = if (!vpnState.isRunning) onRequestVpnAndStart(true) else true
+                        viewModel.notifyActivateWithShizukuState(vpnStarted = vpnStarted)
                     }
                 },
                 onRestoreAll = {
@@ -315,6 +419,12 @@ fun TempDeGoogleAppScreen(
                 isScanning = isScanningTrackers,
                 shizukuReady = shizukuStatus == ShizukuStatus.READY,
                 isBusy = isBusy,
+                query = trackersQuery,
+                filterMode = trackersFilterMode,
+                expandedPkg = expandedTrackerPkg,
+                onQueryChange = { viewModel.setTrackersQuery(it) },
+                onFilterModeChange = { viewModel.setTrackersFilterMode(it) },
+                onExpandedPkgChange = { viewModel.setExpandedTrackerPkg(it) },
                 onRescan = { viewModel.scanTrackers() },
                 onOpenAppSettings = onOpenAppSettings,
                 onToggleFreezeApp = { pkg, name, currentlyEnabled ->
@@ -330,6 +440,10 @@ fun TempDeGoogleAppScreen(
                 log = shizukuLog,
                 isBusy = isBusy,
                 busyPackage = busyPackage,
+                searchQuery = shizukuQuery,
+                selectedTier = shizukuTier,
+                onSearchQueryChange = { viewModel.setShizukuQuery(it) },
+                onTierChange = { viewModel.setShizukuTier(it) },
                 onRequestPermission = { viewModel.requestShizukuPermission() },
                 onRetryStatus = { viewModel.refreshAll(forceRebindShizuku = true) },
                 onSelectPreset = { viewModel.selectPreset(it) },
@@ -353,7 +467,7 @@ fun TempDeGoogleAppScreen(
                 installedPackages = packages,
                 onSelectMode = { viewModel.selectVpnMode(it) },
                 onTogglePackage = { viewModel.toggleFirewalledPackage(it) },
-                onStart = { onRequestVpnAndStart() },
+                onStart = { onRequestVpnAndStart(false) },
                 onStop = { viewModel.stopVpnFirewall() }
             )
 
@@ -368,7 +482,14 @@ fun TempDeGoogleAppScreen(
                 onHideGoogle = { viewModel.hideGoogleAppsInWorkProfile(true) },
                 onUnhideGoogle = { viewModel.hideGoogleAppsInWorkProfile(false) },
                 onToggleIsolation = { viewModel.setCrossProfileIsolation(it) },
-                onRequestWipe = { showWipeConfirm = true }
+                onRequestWipe = {
+                    if (workProfileStatus.isRunningInsideWorkProfile || shizukuStatus == ShizukuStatus.READY) {
+                        showWipeConfirm = true
+                    } else {
+                        viewModel.openInWorkProfile()
+                    }
+                },
+                onRequestClearDeviceOwner = { showClearDeviceOwnerConfirm = true }
             )
         }
     }
@@ -481,14 +602,14 @@ private fun DashboardTab(
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Button(
                                 onClick = onActivateDeGoogle,
-                                enabled = !isBusy && !isFullActive,
+                                enabled = !isBusy,
                                 modifier = Modifier.weight(1f)
-                            ) { Text("Activate Mode") }
+                            ) { Text("Activate Mode", maxLines = 1, overflow = TextOverflow.Ellipsis) }
                             OutlinedButton(
                                 onClick = onRestoreAll,
                                 enabled = !isBusy && isPartialActive,
                                 modifier = Modifier.weight(1f)
-                            ) { Text("Restore Normal") }
+                            ) { Text("Restore Normal", maxLines = 1, overflow = TextOverflow.Ellipsis) }
                         }
                     }
                 }
@@ -547,6 +668,8 @@ private fun DashboardTab(
                 icon = Icons.Default.WorkOutline,
                 title = "Isolated Work Profile",
                 subtitle = when {
+                    workProfileStatus.isDeviceOwner ->
+                        "Device Owner active • Tap to manage or clear for uninstall"
                     workProfileStatus.isRunningInsideWorkProfile ->
                         "Inside De-Googled Space • ${workProfileStatus.hiddenGoogleAppsCount} Google apps hidden"
                     workProfileStatus.hasSecondaryProfileOnDevice ->
@@ -555,10 +678,10 @@ private fun DashboardTab(
                         "Ready • Create a Google-free Work Profile"
                     else -> "Managed profiles not supported on this device"
                 },
-                dotColor = if (workProfileStatus.isRunningInsideWorkProfile) {
-                    MaterialTheme.colorScheme.primary
-                } else {
-                    MaterialTheme.colorScheme.secondary
+                dotColor = when {
+                    workProfileStatus.isDeviceOwner -> MaterialTheme.colorScheme.tertiary
+                    workProfileStatus.isRunningInsideWorkProfile -> MaterialTheme.colorScheme.primary
+                    else -> MaterialTheme.colorScheme.secondary
                 },
                 onClick = { onNavigateTab(4) }
             )
@@ -574,13 +697,16 @@ private fun TrackersTab(
     isScanning: Boolean,
     shizukuReady: Boolean,
     isBusy: Boolean,
+    query: String,
+    filterMode: Int,
+    expandedPkg: String?,
+    onQueryChange: (String) -> Unit,
+    onFilterModeChange: (Int) -> Unit,
+    onExpandedPkgChange: (String?) -> Unit,
     onRescan: () -> Unit,
     onOpenAppSettings: (String) -> Unit,
     onToggleFreezeApp: (String, String, Boolean) -> Unit
 ) {
-    var query by remember { mutableStateOf("") }
-    var filterMode by remember { mutableIntStateOf(0) }
-    var expandedPkg by remember { mutableStateOf<String?>(null) }
 
     val filtered = remember(reports, query, filterMode) {
         reports.filter { r ->
@@ -630,12 +756,12 @@ private fun TrackersTab(
 
                     OutlinedTextField(
                         value = query,
-                        onValueChange = { query = it },
+                        onValueChange = onQueryChange,
                         placeholder = { Text("Search app, permission, or SDK (e.g. Location, Meta)") },
                         leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
                         trailingIcon = {
                             if (query.isNotEmpty()) {
-                                IconButton(onClick = { query = "" }) {
+                                IconButton(onClick = { onQueryChange("") }) {
                                     Icon(Icons.Default.Clear, contentDescription = "Clear search")
                                 }
                             }
@@ -648,15 +774,15 @@ private fun TrackersTab(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        FilterChip(selected = filterMode == 0, onClick = { filterMode = 0 }, label = { Text("All (${reports.size})") })
+                        FilterChip(selected = filterMode == 0, onClick = { onFilterModeChange(0) }, label = { Text("All (${reports.size})") })
                         FilterChip(
                             selected = filterMode == 1,
-                            onClick = { filterMode = 1 },
+                            onClick = { onFilterModeChange(1) },
                             label = { Text("User Apps (${reports.count { !it.isSystemApp }})") }
                         )
                         FilterChip(
                             selected = filterMode == 2,
-                            onClick = { filterMode = 2 },
+                            onClick = { onFilterModeChange(2) },
                             label = {
                                 Text("High Risk (${reports.count { it.riskLevel == RiskLevel.HIGH || it.riskLevel == RiskLevel.CRITICAL }})")
                             }
@@ -701,7 +827,8 @@ private fun TrackersTab(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable { expandedPkg = if (isExpanded) null else report.packageName }
+                    .semantics { stateDescription = if (isExpanded) "Expanded" else "Collapsed" }
+                    .clickable { onExpandedPkgChange(if (isExpanded) null else report.packageName) }
             ) {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
@@ -721,7 +848,7 @@ private fun TrackersTab(
                             StatusPill(text = "${report.riskLevel.label.uppercase()} ${report.riskScore}", color = riskColor)
                             Icon(
                                 if (isExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                                contentDescription = null,
+                                contentDescription = if (isExpanded) "Collapse details" else "Expand details",
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
@@ -767,14 +894,25 @@ private fun TrackersTab(
                                 OutlinedButton(
                                     onClick = { onOpenAppSettings(report.packageName) },
                                     modifier = Modifier.weight(1f)
-                                ) { Text("Revoke in Settings") }
+                                ) { Text("Revoke in Settings", maxLines = 1, overflow = TextOverflow.Ellipsis) }
                                 Button(
                                     onClick = { onToggleFreezeApp(report.packageName, report.appName, report.isEnabled) },
                                     enabled = shizukuReady && !isBusy,
                                     modifier = Modifier.weight(1f)
                                 ) {
-                                    Text(if (report.isEnabled) "Freeze App" else "Unfreeze")
+                                    Text(
+                                        if (report.isEnabled) "Freeze App" else "Unfreeze",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                 }
+                            }
+                            if (!shizukuReady) {
+                                Text(
+                                    "Start and authorize Shizuku to freeze or unfreeze apps directly.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                             }
                         }
                     }
@@ -794,6 +932,10 @@ private fun ShizukuTab(
     log: String,
     isBusy: Boolean,
     busyPackage: String?,
+    searchQuery: String,
+    selectedTier: DeGoogleTier?,
+    onSearchQueryChange: (String) -> Unit,
+    onTierChange: (DeGoogleTier?) -> Unit,
     onRequestPermission: () -> Unit,
     onRetryStatus: () -> Unit,
     onSelectPreset: (DeGooglePreset) -> Unit,
@@ -801,8 +943,6 @@ private fun ShizukuTab(
     onRestoreAll: () -> Unit,
     onTogglePackage: (InstalledGooglePackage) -> Unit
 ) {
-    var searchQuery by remember { mutableStateOf("") }
-    var selectedTier by remember { mutableStateOf<DeGoogleTier?>(null) }
 
     val filtered = remember(packages, searchQuery, selectedTier) {
         packages.filter { pkg ->
@@ -923,12 +1063,12 @@ private fun ShizukuTab(
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
                     value = searchQuery,
-                    onValueChange = { searchQuery = it },
+                    onValueChange = onSearchQueryChange,
                     placeholder = { Text("Filter Google packages...") },
                     leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
                     trailingIcon = {
                         if (searchQuery.isNotEmpty()) {
-                            IconButton(onClick = { searchQuery = "" }) {
+                            IconButton(onClick = { onSearchQueryChange("") }) {
                                 Icon(Icons.Default.Clear, contentDescription = "Clear search")
                             }
                         }
@@ -940,11 +1080,11 @@ private fun ShizukuTab(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    FilterChip(selected = selectedTier == null, onClick = { selectedTier = null }, label = { Text("All") })
+                    FilterChip(selected = selectedTier == null, onClick = { onTierChange(null) }, label = { Text("All") })
                     DeGoogleTier.entries.forEach { tier ->
                         FilterChip(
                             selected = selectedTier == tier,
-                            onClick = { selectedTier = tier },
+                            onClick = { onTierChange(tier) },
                             label = { Text(tier.title) }
                         )
                     }
@@ -1007,7 +1147,10 @@ private fun ShizukuTab(
                     Switch(
                         checked = !pkg.isEnabled,
                         enabled = shizukuStatus == ShizukuStatus.READY && !isBusy && busyPackage != pkg.spec.packageName,
-                        onCheckedChange = { onTogglePackage(pkg) }
+                        onCheckedChange = { onTogglePackage(pkg) },
+                        modifier = Modifier.semantics {
+                            contentDescription = "Freeze ${pkg.spec.displayName}"
+                        }
                     )
                 }
             }
@@ -1091,19 +1234,25 @@ private fun FirewallTab(
                         },
                         style = MaterialTheme.typography.bodySmall
                     )
+                    val canStartOrRestart = (!vpnState.isRunning || needsRestart) &&
+                        (selectedMode != VpnFirewallMode.APP_SINKHOLE || firewalledPackages.isNotEmpty())
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
                             onClick = onStart,
-                            enabled = !vpnState.isRunning || needsRestart,
+                            enabled = canStartOrRestart,
                             modifier = Modifier.weight(1f)
                         ) {
-                            Text(if (needsRestart) "Restart Firewall" else "Start Firewall")
+                            Text(
+                                if (needsRestart) "Restart Firewall" else "Start Firewall",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                         OutlinedButton(
                             onClick = onStop,
                             enabled = vpnState.isRunning,
                             modifier = Modifier.weight(1f)
-                        ) { Text("Stop Firewall") }
+                        ) { Text("Stop Firewall", maxLines = 1, overflow = TextOverflow.Ellipsis) }
                     }
                 }
             }
@@ -1132,6 +1281,22 @@ private fun FirewallTab(
         }
 
         if (selectedMode == VpnFirewallMode.APP_SINKHOLE) {
+            if (firewalledPackages.isEmpty()) {
+                item {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        shape = MaterialTheme.shapes.small,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            "Select at least one installed Google package below before starting App Firewall.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
+                }
+            }
             val coreGmsSelected = GooglePackageCatalog.packages.any {
                 it.tier == DeGoogleTier.CORE_SERVICES && it.packageName in firewalledPackages
             }
@@ -1180,7 +1345,10 @@ private fun FirewallTab(
                         }
                         Switch(
                             checked = spec.packageName in firewalledPackages,
-                            onCheckedChange = { onTogglePackage(spec.packageName) }
+                            onCheckedChange = { onTogglePackage(spec.packageName) },
+                            modifier = Modifier.semantics {
+                                contentDescription = "Firewall ${spec.displayName}"
+                            }
                         )
                     }
                 }
@@ -1201,7 +1369,8 @@ private fun WorkProfileTab(
     onHideGoogle: () -> Unit,
     onUnhideGoogle: () -> Unit,
     onToggleIsolation: (Boolean) -> Unit,
-    onRequestWipe: () -> Unit
+    onRequestWipe: () -> Unit,
+    onRequestClearDeviceOwner: () -> Unit
 ) {
     val supportsIsolationRestriction = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
 
@@ -1223,14 +1392,44 @@ private fun WorkProfileTab(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
 
+                    if (status.isDeviceOwner) {
+                        StatusPill(
+                            text = "DEVICE OWNER ACTIVE",
+                            color = MaterialTheme.colorScheme.tertiary
+                        )
+                        Text(
+                            "TempDeGoogle is currently set as Device Owner on this user, which blocks normal uninstallation in Android Settings.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Button(
+                            onClick = onRequestClearDeviceOwner,
+                            enabled = !isBusy,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.error,
+                                contentColor = MaterialTheme.colorScheme.onError
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("Clear Device Owner (Allow Uninstall)", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                    }
+
                     if (!status.isRunningInsideWorkProfile) {
                         Button(
                             onClick = onProvision,
-                            enabled = status.isProvisioningSupported && !status.hasSecondaryProfileOnDevice,
+                            enabled = status.isProvisioningSupported &&
+                                !status.hasSecondaryProfileOnDevice &&
+                                !status.isDeviceOwner &&
+                                !isBusy,
                             modifier = Modifier.fillMaxWidth()
                         ) { Text("Create De-Googled Work Profile") }
 
-                        if (!status.isProvisioningSupported) {
+                        if (status.isDeviceOwner) {
+                            Text(
+                                "Clear Device Owner above before creating a separate Work Profile.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        } else if (!status.isProvisioningSupported) {
                             Text(
                                 "Managed Work Profiles are not supported on this device or ROM.",
                                 style = MaterialTheme.typography.bodySmall,
@@ -1260,7 +1459,10 @@ private fun WorkProfileTab(
                             Button(
                                 onClick = onRequestWipe,
                                 enabled = !isBusy,
-                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.error,
+                                    contentColor = MaterialTheme.colorScheme.onError
+                                ),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Text(if (shizukuReady) "Wipe & Remove Work Profile" else "Open & Wipe Work Profile")
@@ -1304,13 +1506,19 @@ private fun WorkProfileTab(
                             Switch(
                                 checked = status.crossProfileIsolated,
                                 enabled = !isBusy && supportsIsolationRestriction,
-                                onCheckedChange = onToggleIsolation
+                                onCheckedChange = onToggleIsolation,
+                                modifier = Modifier.semantics {
+                                    contentDescription = "Block cross-profile sharing"
+                                }
                             )
                         }
                         Button(
                             onClick = onRequestWipe,
                             enabled = !isBusy,
-                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.error,
+                                contentColor = MaterialTheme.colorScheme.onError
+                            ),
                             modifier = Modifier.fillMaxWidth()
                         ) { Text("Wipe & Remove Work Profile") }
                     }
@@ -1375,8 +1583,8 @@ private fun StatTile(label: String, value: String, modifier: Modifier = Modifier
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Text(value, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-            Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(value, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }

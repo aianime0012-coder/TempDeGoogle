@@ -12,18 +12,24 @@ import com.tempdegoogle.app.TempDeGoogleApp
 import com.tempdegoogle.app.privacy.AppPrivacyReport
 import com.tempdegoogle.app.privacy.AppTrackerScanner
 import com.tempdegoogle.app.shizuku.DeGooglePreset
+import com.tempdegoogle.app.shizuku.DeGoogleTier
 import com.tempdegoogle.app.shizuku.InstalledGooglePackage
 import com.tempdegoogle.app.shizuku.ShizukuStatus
 import com.tempdegoogle.app.vpn.DeGoogleVpnService
 import com.tempdegoogle.app.vpn.VpnFirewallMode
 import com.tempdegoogle.app.vpn.VpnFirewallState
 import com.tempdegoogle.app.workprofile.WorkProfileStatus
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 class DeGoogleViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -31,6 +37,7 @@ class DeGoogleViewModel(application: Application) : AndroidViewModel(application
     private val shizuku = app.shizukuManager
     private val workProfile = app.workProfileManager
     private val prefs = app.getSharedPreferences("temp_degoogle_prefs", Context.MODE_PRIVATE)
+    private val scanMutex = Mutex()
 
     val shizukuStatus: StateFlow<ShizukuStatus> = shizuku.status
     val installedPackages: StateFlow<List<InstalledGooglePackage>> = shizuku.packages
@@ -39,7 +46,7 @@ class DeGoogleViewModel(application: Application) : AndroidViewModel(application
     val vpnState: StateFlow<VpnFirewallState> = DeGoogleVpnService.state
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), VpnFirewallState())
 
-    private val _selectedPreset = MutableStateFlow(DeGooglePreset.BALANCED)
+    private val _selectedPreset = MutableStateFlow(loadSelectedPreset())
     val selectedPreset: StateFlow<DeGooglePreset> = _selectedPreset.asStateFlow()
 
     private val _vpnMode = MutableStateFlow(loadVpnMode())
@@ -48,7 +55,15 @@ class DeGoogleViewModel(application: Application) : AndroidViewModel(application
     private val _firewalledPackages = MutableStateFlow(loadFirewalledPackages())
     val firewalledPackages: StateFlow<Set<String>> = _firewalledPackages.asStateFlow()
 
-    private val _workProfileStatus = MutableStateFlow(workProfile.getStatus())
+    private val _workProfileStatus = MutableStateFlow(
+        WorkProfileStatus(
+            isProvisioningSupported = false,
+            isRunningInsideWorkProfile = false,
+            hasSecondaryProfileOnDevice = false,
+            hiddenGoogleAppsCount = 0,
+            crossProfileIsolated = false
+        )
+    )
     val workProfileStatus: StateFlow<WorkProfileStatus> = _workProfileStatus.asStateFlow()
 
     private val _privacyReports = MutableStateFlow<List<AppPrivacyReport>>(emptyList())
@@ -63,31 +78,83 @@ class DeGoogleViewModel(application: Application) : AndroidViewModel(application
     private val _busyPackage = MutableStateFlow<String?>(null)
     val busyPackage: StateFlow<String?> = _busyPackage.asStateFlow()
 
-    private val _bannerMessage = MutableStateFlow<String?>(null)
-    val bannerMessage: StateFlow<String?> = _bannerMessage.asStateFlow()
+    private val _bannerChannel = Channel<String>(Channel.BUFFERED)
+    val bannerEvents: Flow<String> = _bannerChannel.receiveAsFlow()
 
     private val _themeMode = MutableStateFlow(loadThemeMode())
     val themeMode: StateFlow<ThemeMode> = _themeMode.asStateFlow()
 
+    // Preserved tab search/filter state
+    private val _trackersQuery = MutableStateFlow("")
+    val trackersQuery: StateFlow<String> = _trackersQuery.asStateFlow()
+
+    private val _trackersFilterMode = MutableStateFlow(0)
+    val trackersFilterMode: StateFlow<Int> = _trackersFilterMode.asStateFlow()
+
+    private val _shizukuQuery = MutableStateFlow("")
+    val shizukuQuery: StateFlow<String> = _shizukuQuery.asStateFlow()
+
+    private val _shizukuTier = MutableStateFlow<DeGoogleTier?>(null)
+    val shizukuTier: StateFlow<DeGoogleTier?> = _shizukuTier.asStateFlow()
+
+    private val _expandedTrackerPkg = MutableStateFlow<String?>(null)
+    val expandedTrackerPkg: StateFlow<String?> = _expandedTrackerPkg.asStateFlow()
+
+    private var pendingShizukuAfterVpnGrant = false
+
     init {
         viewModelScope.launch {
             DeGoogleVpnService.state.collect { state ->
-                if (state.isRunning) {
-                    _vpnMode.value = state.mode
-                }
                 state.errorMessage?.let { err ->
-                    _bannerMessage.value = err
+                    emitBanner(err)
                     DeGoogleVpnService.clearError()
                 }
             }
         }
-        refreshAll(rescanTrackers = true)
+        scanTrackers()
+    }
+
+    fun setExpandedTrackerPkg(pkg: String?) {
+        _expandedTrackerPkg.value = pkg
+    }
+
+    fun setTrackersQuery(query: String) {
+        _trackersQuery.value = query
+    }
+
+    fun setTrackersFilterMode(mode: Int) {
+        _trackersFilterMode.value = mode
+    }
+
+    fun setShizukuQuery(query: String) {
+        _shizukuQuery.value = query
+    }
+
+    fun setShizukuTier(tier: DeGoogleTier?) {
+        _shizukuTier.value = tier
+    }
+
+    fun setPendingShizukuAfterVpnGrant(pending: Boolean) {
+        pendingShizukuAfterVpnGrant = pending
+    }
+
+    fun onVpnPermissionResult(granted: Boolean) {
+        val activateShizuku = pendingShizukuAfterVpnGrant
+        pendingShizukuAfterVpnGrant = false
+        if (granted) {
+            val started = startVpnFirewall()
+            if (activateShizuku && started) {
+                notifyActivateWithShizukuState(vpnStarted = true)
+            }
+        } else {
+            emitBanner("VPN permission denied or blocked by another Always-On VPN.")
+        }
     }
 
     fun refreshAll(forceRebindShizuku: Boolean = false, rescanTrackers: Boolean = false) {
         shizuku.refreshStatus(forceRebind = forceRebindShizuku)
-        _workProfileStatus.value = workProfile.getStatus()
         viewModelScope.launch {
+            _workProfileStatus.value = workProfile.getStatus()
             shizuku.refreshInstalledPackages()
             if (rescanTrackers) {
                 scanTrackersInternal()
@@ -96,22 +163,27 @@ class DeGoogleViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun scanTrackers() {
-        if (_isScanningTrackers.value) return
         viewModelScope.launch {
             scanTrackersInternal()
         }
     }
 
     private suspend fun scanTrackersInternal() {
-        _isScanningTrackers.value = true
-        _privacyReports.value = runCatching {
-            AppTrackerScanner.scanInstalledApps(app)
-        }.getOrDefault(emptyList())
-        _isScanningTrackers.value = false
+        if (!scanMutex.tryLock()) return
+        try {
+            _isScanningTrackers.value = true
+            _privacyReports.value = runCatching {
+                AppTrackerScanner.scanInstalledApps(app)
+            }.getOrDefault(emptyList())
+        } finally {
+            _isScanningTrackers.value = false
+            scanMutex.unlock()
+        }
     }
 
     fun selectPreset(preset: DeGooglePreset) {
         _selectedPreset.value = preset
+        prefs.edit().putString(KEY_SELECTED_PRESET, preset.name).apply()
     }
 
     fun selectVpnMode(mode: VpnFirewallMode) {
@@ -137,35 +209,41 @@ class DeGoogleViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             _isBusy.value = true
             _busyPackage.value = pkg.spec.packageName
-            val ok = shizuku.setPackageEnabled(pkg.spec.packageName, enable = !pkg.isEnabled)
-            if (!ok) {
-                _bannerMessage.value = "Could not update ${pkg.spec.displayName}. Check Shizuku status."
-            } else {
-                scanTrackersInternal()
+            try {
+                val ok = shizuku.setPackageEnabled(pkg.spec.packageName, enable = !pkg.isEnabled)
+                if (!ok) {
+                    emitBanner("Could not update ${pkg.spec.displayName}. Check Shizuku status.")
+                } else {
+                    scanTrackersInternal()
+                }
+            } finally {
+                _busyPackage.value = null
+                _isBusy.value = false
             }
-            _busyPackage.value = null
-            _isBusy.value = false
         }
     }
 
     fun setPackageEnabledByName(packageName: String, appName: String, enable: Boolean) {
         if (shizukuStatus.value != ShizukuStatus.READY) {
-            _bannerMessage.value = "Start and authorize Shizuku first to manage $appName."
+            emitBanner("Start and authorize Shizuku first to manage $appName.")
             return
         }
         if (_isBusy.value) return
         viewModelScope.launch {
             _isBusy.value = true
             _busyPackage.value = packageName
-            val ok = shizuku.setPackageEnabled(packageName, enable = enable)
-            if (ok) {
-                _bannerMessage.value = if (enable) "Unfroze $appName." else "Temporarily froze $appName."
-                scanTrackersInternal()
-            } else {
-                _bannerMessage.value = "Failed to update $appName via Shizuku."
+            try {
+                val ok = shizuku.setPackageEnabled(packageName, enable = enable)
+                if (ok) {
+                    emitBanner(if (enable) "Unfroze $appName." else "Temporarily froze $appName.")
+                    scanTrackersInternal()
+                } else {
+                    emitBanner("Failed to update $appName via Shizuku.")
+                }
+            } finally {
+                _busyPackage.value = null
+                _isBusy.value = false
             }
-            _busyPackage.value = null
-            _isBusy.value = false
         }
     }
 
@@ -173,10 +251,13 @@ class DeGoogleViewModel(application: Application) : AndroidViewModel(application
         if (_isBusy.value) return
         viewModelScope.launch {
             _isBusy.value = true
-            val count = shizuku.applyPreset(_selectedPreset.value)
-            scanTrackersInternal()
-            _bannerMessage.value = "Froze $count Google package(s) using ${_selectedPreset.value.label}."
-            _isBusy.value = false
+            try {
+                val count = shizuku.applyPreset(_selectedPreset.value)
+                scanTrackersInternal()
+                emitBanner("Froze $count Google package(s) using ${_selectedPreset.value.label}.")
+            } finally {
+                _isBusy.value = false
+            }
         }
     }
 
@@ -184,25 +265,32 @@ class DeGoogleViewModel(application: Application) : AndroidViewModel(application
         if (_isBusy.value) return
         viewModelScope.launch {
             _isBusy.value = true
-            val count = shizuku.restoreAllFrozen()
-            scanTrackersInternal()
-            _bannerMessage.value = "Restored $count previously frozen Google package(s)."
-            _isBusy.value = false
+            try {
+                val count = shizuku.restoreAllFrozen()
+                scanTrackersInternal()
+                emitBanner("Restored $count previously frozen Google package(s).")
+            } finally {
+                _isBusy.value = false
+            }
         }
     }
 
     fun notifyActivateWithShizukuState(vpnStarted: Boolean) {
         when (shizukuStatus.value) {
             ShizukuStatus.READY -> applySelectedPreset()
-            ShizukuStatus.BINDING -> _bannerMessage.value = if (vpnStarted) {
-                "Starting firewall; Shizuku is still connecting."
-            } else {
-                "Shizuku is still connecting—try again in a moment."
-            }
-            ShizukuStatus.PERMISSION_REQUIRED -> _bannerMessage.value =
+            ShizukuStatus.BINDING -> emitBanner(
+                if (vpnStarted) {
+                    "Starting firewall; Shizuku is still connecting."
+                } else {
+                    "Shizuku is still connecting—try again in a moment."
+                }
+            )
+            ShizukuStatus.PERMISSION_REQUIRED -> emitBanner(
                 "Grant Shizuku permission in the Shizuku tab to also freeze Google apps."
-            ShizukuStatus.NOT_RUNNING -> _bannerMessage.value =
+            )
+            ShizukuStatus.NOT_RUNNING -> emitBanner(
                 "Start Shizuku via Wireless Debugging to also freeze Google packages."
+            )
         }
     }
 
@@ -210,14 +298,21 @@ class DeGoogleViewModel(application: Application) : AndroidViewModel(application
         if (shizukuStatus.value == ShizukuStatus.READY) {
             restoreAllFrozenPackages()
         } else {
-            _bannerMessage.value = "Restored normal mode (Shizuku not connected, no packages changed)."
+            val hasFrozen = installedPackages.value.any { !it.isEnabled && it.frozenByUs }
+            emitBanner(
+                if (hasFrozen) {
+                    "VPN stopped, but Shizuku is disconnected—frozen packages could not be restored."
+                } else {
+                    "Restored normal mode (Shizuku not connected, no packages changed)."
+                }
+            )
         }
     }
 
     fun startVpnFirewall(): Boolean {
         val pkgs = _firewalledPackages.value
         if (_vpnMode.value == VpnFirewallMode.APP_SINKHOLE && pkgs.isEmpty()) {
-            _bannerMessage.value = "Select at least one Google package in the Firewall tab."
+            emitBanner("Select at least one Google package in the Firewall tab.")
             return false
         }
         if (_vpnMode.value == VpnFirewallMode.DNS_TELEMETRY_SINKHOLE) {
@@ -238,8 +333,7 @@ class DeGoogleViewModel(application: Application) : AndroidViewModel(application
             Settings.Global.getString(app.contentResolver, "private_dns_mode")
         }.getOrNull()
         if (mode == "hostname" || mode == "opportunistic") {
-            _bannerMessage.value =
-                "Android Private DNS ($mode) is enabled and may bypass the local DNS blocker."
+            emitBanner("Android Private DNS ($mode) is enabled and may bypass the local DNS blocker.")
         }
     }
 
@@ -252,93 +346,128 @@ class DeGoogleViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun hideGoogleAppsInWorkProfile(hide: Boolean) {
+        if (_isBusy.value) return
         viewModelScope.launch {
             _isBusy.value = true
-            val count = workProfile.setGoogleAppsHidden(hide)
-            _workProfileStatus.value = workProfile.getStatus()
-            _bannerMessage.value = if (hide) {
-                "Hid $count Google app(s) inside Work Profile."
-            } else {
-                "Unhid $count Google app(s) inside Work Profile."
+            try {
+                val count = workProfile.setGoogleAppsHidden(hide)
+                _workProfileStatus.value = workProfile.getStatus()
+                emitBanner(
+                    if (hide) "Hid $count Google app(s) inside Work Profile."
+                    else "Unhid $count Google app(s) inside Work Profile."
+                )
+            } finally {
+                _isBusy.value = false
             }
-            _isBusy.value = false
         }
     }
 
     fun setCrossProfileIsolation(isolated: Boolean) {
-        val ok = workProfile.setCrossProfileIsolation(isolated)
-        _workProfileStatus.value = workProfile.getStatus()
-        if (!ok) {
-            _bannerMessage.value = "Could not update cross-profile restriction."
+        if (_isBusy.value) return
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val ok = workProfile.setCrossProfileIsolation(isolated)
+                _workProfileStatus.value = workProfile.getStatus()
+                if (!ok) {
+                    emitBanner("Could not update cross-profile restriction.")
+                }
+            } finally {
+                _isBusy.value = false
+            }
         }
     }
 
     fun openInWorkProfile() {
         if (!workProfile.openInWorkProfile()) {
-            _bannerMessage.value = "Could not launch Work Profile app. Open TempDeGoogle from your Work tab."
+            emitBanner("Could not launch Work Profile app. Open TempDeGoogle from your Work tab.")
         }
     }
 
     fun setWorkProfilePaused(pause: Boolean) {
         val userId = _workProfileStatus.value.workProfileUserId
         if (userId == null) {
-            _bannerMessage.value = "No secondary Work Profile found."
+            emitBanner("No secondary Work Profile found.")
             return
         }
         if (shizukuStatus.value != ShizukuStatus.READY) {
-            _bannerMessage.value = "Start and authorize Shizuku to pause/resume the Work Profile from here."
+            emitBanner("Start and authorize Shizuku to pause/resume the Work Profile from here.")
             return
         }
         if (_isBusy.value) return
         viewModelScope.launch {
             _isBusy.value = true
-            val ok = shizuku.setWorkProfileRunning(userId, running = !pause)
-            _workProfileStatus.value = workProfile.getStatus()
-            _bannerMessage.value = when {
-                ok && pause -> "Work Profile paused."
-                ok && !pause -> "Work Profile resumed."
-                else -> "Failed to update Work Profile state via Shizuku."
+            try {
+                val ok = shizuku.setWorkProfileRunning(userId, running = !pause)
+                _workProfileStatus.value = workProfile.getStatus()
+                emitBanner(
+                    when {
+                        ok && pause -> "Work Profile paused."
+                        ok && !pause -> "Work Profile resumed."
+                        else -> "Failed to update Work Profile state via Shizuku."
+                    }
+                )
+            } finally {
+                _isBusy.value = false
             }
-            _isBusy.value = false
+        }
+    }
+
+    fun clearDeviceOwner() {
+        if (_isBusy.value) return
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val cleared = workProfile.clearDeviceOwner()
+                _workProfileStatus.value = workProfile.getStatus()
+                emitBanner(
+                    if (cleared) {
+                        "Device Owner cleared. You can now uninstall TempDeGoogle normally."
+                    } else {
+                        "TempDeGoogle is not Device Owner or could not clear Device Owner."
+                    }
+                )
+            } finally {
+                _isBusy.value = false
+            }
         }
     }
 
     fun wipeWorkProfile() {
-        val status = workProfile.getStatus()
-        if (status.isRunningInsideWorkProfile) {
-            if (!workProfile.wipeWorkProfile()) {
-                _bannerMessage.value = "Could not wipe Work Profile."
-            }
-            return
-        }
-
-        val userId = status.workProfileUserId
-        if (shizukuStatus.value == ShizukuStatus.READY && userId != null) {
-            if (_isBusy.value) return
-            viewModelScope.launch {
-                _isBusy.value = true
-                val ok = shizuku.removeWorkProfile(userId)
-                _workProfileStatus.value = workProfile.getStatus()
-                _bannerMessage.value = if (ok) {
-                    "Work Profile removed from device."
-                } else {
-                    "Failed to remove Work Profile via Shizuku."
+        if (_isBusy.value) return
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val status = workProfile.getStatus()
+                if (status.isRunningInsideWorkProfile) {
+                    if (!workProfile.wipeWorkProfile()) {
+                        emitBanner("Could not wipe Work Profile.")
+                    }
+                    return@launch
                 }
+
+                val userId = status.workProfileUserId
+                if (shizukuStatus.value == ShizukuStatus.READY && userId != null) {
+                    val ok = shizuku.removeWorkProfile(userId)
+                    _workProfileStatus.value = workProfile.getStatus()
+                    emitBanner(if (ok) "Work Profile removed from device." else "Failed to remove Work Profile via Shizuku.")
+                } else if (!workProfile.openInWorkProfile()) {
+                    emitBanner("Start Shizuku or open TempDeGoogle inside the Work Profile to remove it.")
+                }
+            } finally {
                 _isBusy.value = false
             }
-        } else if (!workProfile.openInWorkProfile()) {
-            _bannerMessage.value = "Start Shizuku or open TempDeGoogle inside the Work Profile to remove it."
         }
     }
 
     fun createProvisionWorkProfileIntent(): Intent = workProfile.createProvisionIntent()
 
     fun showBanner(message: String) {
-        _bannerMessage.value = message
+        emitBanner(message)
     }
 
-    fun clearBanner() {
-        _bannerMessage.value = null
+    private fun emitBanner(message: String) {
+        _bannerChannel.trySend(message)
     }
 
     fun cycleThemeMode() {
@@ -346,7 +475,13 @@ class DeGoogleViewModel(application: Application) : AndroidViewModel(application
         val next = entries[(_themeMode.value.ordinal + 1) % entries.size]
         _themeMode.value = next
         prefs.edit().putString(KEY_THEME_MODE, next.name).apply()
-        _bannerMessage.value = "Theme: ${next.label}"
+        emitBanner("Theme: ${next.label}")
+    }
+
+    private fun loadSelectedPreset(): DeGooglePreset {
+        val raw = prefs.getString(KEY_SELECTED_PRESET, DeGooglePreset.BALANCED.name)
+        return runCatching { DeGooglePreset.valueOf(raw ?: DeGooglePreset.BALANCED.name) }
+            .getOrDefault(DeGooglePreset.BALANCED)
     }
 
     private fun loadThemeMode(): ThemeMode {
@@ -370,5 +505,6 @@ class DeGoogleViewModel(application: Application) : AndroidViewModel(application
         private const val KEY_FIREWALLED_PACKAGES = "firewalled_packages"
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_VPN_MODE = "vpn_mode"
+        private const val KEY_SELECTED_PRESET = "selected_preset"
     }
 }

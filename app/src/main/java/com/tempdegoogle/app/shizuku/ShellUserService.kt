@@ -1,5 +1,6 @@
 package com.tempdegoogle.app.shizuku
 
+import android.os.Build
 import androidx.annotation.Keep
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -13,7 +14,10 @@ import kotlin.system.exitProcess
 class ShellUserService @Keep constructor() : IShellUserService.Stub() {
 
     override fun destroy() {
-        exitProcess(0)
+        Thread {
+            runCatching { Thread.sleep(100) }
+            exitProcess(0)
+        }.apply { isDaemon = true; start() }
     }
 
     override fun setPackageEnabled(packageName: String, userId: Int, enable: Boolean): String {
@@ -29,31 +33,53 @@ class ShellUserService @Keep constructor() : IShellUserService.Stub() {
     }
 
     override fun removeWorkProfile(userId: Int): String {
-        val args = buildRemoveWorkProfileArgs(userId)
+        val args = buildRemoveWorkProfileArgs(userId, Build.VERSION.SDK_INT)
             ?: return "EXIT=-1\nInvalid work profile userId (must be > 0)"
         return runProcess(args, timeoutSeconds = 20)
     }
 
     private fun runProcess(args: List<String>, timeoutSeconds: Long = 10): String {
+        var process: Process? = null
         return try {
-            val process = ProcessBuilder(args)
+            process = ProcessBuilder(args)
                 .redirectErrorStream(true)
                 .start()
+
+            val sb = StringBuffer()
+            val readerThread = Thread {
+                runCatching {
+                    BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
+                        val buf = CharArray(2048)
+                        var remaining = MAX_OUTPUT_CHARS
+                        while (remaining > 0) {
+                            val n = reader.read(buf, 0, minOf(buf.size, remaining))
+                            if (n < 0) break
+                            sb.append(buf, 0, n)
+                            remaining -= n
+                        }
+                    }
+                }
+            }.apply { isDaemon = true; start() }
+
             val finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
             if (!finished) {
                 process.destroyForcibly()
+                process.waitFor(1, TimeUnit.SECONDS)
+                runCatching { process.inputStream.close() }
+                readerThread.join(500)
                 return "EXIT=-2\nCommand timed out after ${timeoutSeconds}s"
             }
-            val output = BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
-                reader.readText()
-            }
-            "EXIT=${process.exitValue()}\n$output".trim()
+
+            readerThread.join(1000)
+            "EXIT=${process.exitValue()}\n${sb.toString().trim()}".trim()
         } catch (e: Exception) {
+            process?.destroyForcibly()
             "EXIT=-1\n${e.message.orEmpty()}"
         }
     }
 
     companion object {
+        private const val MAX_OUTPUT_CHARS = 64 * 1024
         private val PACKAGE_NAME_REGEX = Regex("^[a-zA-Z0-9_.]+$")
 
         internal fun buildPmCommandArgs(packageName: String, userId: Int, enable: Boolean): List<String>? {
@@ -71,9 +97,13 @@ class ShellUserService @Keep constructor() : IShellUserService.Stub() {
             }
         }
 
-        internal fun buildRemoveWorkProfileArgs(userId: Int): List<String>? {
+        internal fun buildRemoveWorkProfileArgs(userId: Int, sdkInt: Int = Build.VERSION.SDK_INT): List<String>? {
             if (userId <= 0) return null
-            return listOf("pm", "remove-user", "--wait", userId.toString())
+            return if (sdkInt >= Build.VERSION_CODES.R) {
+                listOf("pm", "remove-user", "--wait", userId.toString())
+            } else {
+                listOf("pm", "remove-user", userId.toString())
+            }
         }
     }
 }

@@ -23,6 +23,8 @@ class DeGoogleVpnServiceTest {
         // Ending the active session succeeds and clears current
         assertTrue(tracker.endSessionIfCurrent(second))
         assertFalse(tracker.isCurrent(second))
+        assertFalse(tracker.isCurrent(0L))
+        assertFalse(tracker.endSessionIfCurrent(0L))
     }
 
     @Test

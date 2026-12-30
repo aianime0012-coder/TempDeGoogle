@@ -6,6 +6,8 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 enum class RiskLevel(val label: String) {
@@ -45,11 +47,17 @@ object AppTrackerScanner {
         val weight: Int
     )
 
+    private val locationPermissions = setOf(
+        Manifest.permission.ACCESS_BACKGROUND_LOCATION,
+        Manifest.permission.ACCESS_FINE_LOCATION,
+        Manifest.permission.ACCESS_COARSE_LOCATION
+    )
+
     private val permissionRules = listOf(
         PermissionRule(Manifest.permission.ACCESS_BACKGROUND_LOCATION, "Background Location", 25),
         PermissionRule(Manifest.permission.ACCESS_FINE_LOCATION, "Precise Location", 18),
         PermissionRule(Manifest.permission.ACCESS_COARSE_LOCATION, "Approx. Location", 10),
-        PermissionRule("com.google.android.gms.permission.AD_ID", "Advertising ID", 15),
+        PermissionRule("com.google.android.gms.permission.AD_ID", "Advertising ID", 10),
         PermissionRule(Manifest.permission.READ_CONTACTS, "Contacts", 18),
         PermissionRule(Manifest.permission.GET_ACCOUNTS, "Google/Device Accounts", 14),
         PermissionRule(Manifest.permission.READ_CALL_LOG, "Call Log", 22),
@@ -59,7 +67,7 @@ object AppTrackerScanner {
         PermissionRule(Manifest.permission.READ_PHONE_STATE, "Device / SIM ID", 12),
         PermissionRule(Manifest.permission.ACTIVITY_RECOGNITION, "Physical Activity", 12),
         PermissionRule(Manifest.permission.BLUETOOTH_SCAN, "Nearby Bluetooth", 10),
-        PermissionRule(Manifest.permission.QUERY_ALL_PACKAGES, "Installed App List", 12)
+        PermissionRule(Manifest.permission.QUERY_ALL_PACKAGES, "Installed App List", 8)
     )
 
     private val trackerSignatures: List<Pair<String, String>> = listOf(
@@ -67,7 +75,7 @@ object AppTrackerScanner {
         "com.google.firebase.analytics" to "Google Firebase Analytics",
         "com.google.firebase.crashlytics" to "Firebase Crashlytics",
         "com.google.android.gms.ads" to "Google AdMob / GMS Ads",
-        "com.facebook.appevents" to "Meta App Events",
+        "com.facebook.appevents" to "Meta / Facebook SDK",
         "com.facebook.sdk" to "Meta / Facebook SDK",
         "com.appsflyer" to "AppsFlyer Attribution",
         "com.adjust.sdk" to "Adjust Attribution",
@@ -80,51 +88,65 @@ object AppTrackerScanner {
         "com.unity3d.ads" to "Unity Ads"
     )
 
+    private val compiledTrackerSignatures: List<Pair<Regex, String>> = trackerSignatures.map { (sig, label) ->
+        Regex("(?:^|[._])${Regex.escape(sig)}(?:$|[._])") to label
+    }
+
     suspend fun scanInstalledApps(context: Context): List<AppPrivacyReport> = withContext(Dispatchers.IO) {
         val pm = context.packageManager
-        val flags = PackageManager.GET_PERMISSIONS or
-            PackageManager.GET_META_DATA or
+        val permFlags = PackageManager.GET_PERMISSIONS or PackageManager.MATCH_DISABLED_COMPONENTS
+        val componentFlags = PackageManager.GET_META_DATA or
             PackageManager.GET_SERVICES or
             PackageManager.GET_RECEIVERS or
-            PackageManager.GET_PROVIDERS
+            PackageManager.GET_PROVIDERS or
+            PackageManager.GET_ACTIVITIES or
+            PackageManager.MATCH_DISABLED_COMPONENTS
 
         val installed = pm.getInstalledApplications(PackageManager.MATCH_DISABLED_COMPONENTS)
-        val reports = ArrayList<AppPrivacyReport>(installed.size)
+        val reports = ArrayList<Pair<Int, AppPrivacyReport>>(installed.size)
 
         for (appInfo in installed) {
+            currentCoroutineContext().ensureActive()
             if (appInfo.packageName == context.packageName) continue
-            val pkgInfo = runCatching { pm.getPackageInfo(appInfo.packageName, flags) }.getOrNull() ?: continue
-            val appName = runCatching { pm.getApplicationLabel(appInfo).toString() }.getOrDefault(appInfo.packageName)
+
+            val permInfo = runCatching { pm.getPackageInfo(appInfo.packageName, permFlags) }.getOrNull()
+                ?: continue
+            val compInfo = runCatching { pm.getPackageInfo(appInfo.packageName, componentFlags) }.getOrNull()
+
+            val appName = appInfo.nonLocalizedLabel?.toString()
+                ?: runCatching { pm.getApplicationLabel(appInfo).toString() }.getOrDefault(appInfo.packageName)
             val isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
 
-            val report = analyzePackageInfo(
+            val (rawScore, report) = analyzePackageInfoWithRawScore(
                 packageName = appInfo.packageName,
                 appName = appName,
                 isSystemApp = isSystem,
                 isEnabled = appInfo.enabled,
-                pkgInfo = pkgInfo
+                permInfo = permInfo,
+                compInfo = compInfo ?: permInfo
             )
             if (report.trackedData.isNotEmpty() || report.embeddedTrackers.isNotEmpty()) {
-                reports.add(report)
+                reports.add(rawScore to report)
             }
         }
 
         reports.sortedWith(
-            compareByDescending<AppPrivacyReport> { it.riskScore }
-                .thenByDescending { it.embeddedTrackers.size }
-                .thenBy { it.appName.lowercase() }
-        )
+            compareByDescending<Pair<Int, AppPrivacyReport>> { it.first }
+                .thenByDescending { it.second.embeddedTrackers.size }
+                .thenBy { it.second.appName.lowercase() }
+        ).map { it.second }
     }
 
-    internal fun analyzePackageInfo(
+    internal fun analyzePackageInfoWithRawScore(
         packageName: String,
         appName: String,
         isSystemApp: Boolean,
         isEnabled: Boolean,
-        pkgInfo: PackageInfo
-    ): AppPrivacyReport {
-        val reqPerms = pkgInfo.requestedPermissions ?: emptyArray()
-        val reqFlags = pkgInfo.requestedPermissionsFlags ?: IntArray(0)
+        permInfo: PackageInfo,
+        compInfo: PackageInfo
+    ): Pair<Int, AppPrivacyReport> {
+        val reqPerms = permInfo.requestedPermissions ?: emptyArray()
+        val reqFlags = permInfo.requestedPermissionsFlags ?: IntArray(0)
 
         val grantedSet = HashSet<String>()
         val requestedSet = HashSet<String>()
@@ -136,13 +158,14 @@ object AppTrackerScanner {
         }
 
         val componentNames = buildList {
-            pkgInfo.services?.forEach { add(it.name) }
-            pkgInfo.receivers?.forEach { add(it.name) }
-            pkgInfo.providers?.forEach { add(it.name) }
-            pkgInfo.applicationInfo?.metaData?.keySet()?.forEach { add(it) }
+            compInfo.services?.forEach { add(it.name) }
+            compInfo.receivers?.forEach { add(it.name) }
+            compInfo.providers?.forEach { add(it.name) }
+            compInfo.activities?.forEach { add(it.name) }
+            compInfo.applicationInfo?.metaData?.keySet()?.forEach { add(it) }
         }
 
-        return evaluateSignals(
+        return evaluateSignalsWithRawScore(
             packageName = packageName,
             appName = appName,
             isSystemApp = isSystemApp,
@@ -153,9 +176,6 @@ object AppTrackerScanner {
         )
     }
 
-    /**
-     * Pure-Kotlin evaluation function (also unit-testable on JVM without Android framework mocks).
-     */
     internal fun evaluateSignals(
         packageName: String,
         appName: String,
@@ -164,9 +184,31 @@ object AppTrackerScanner {
         requestedPermissions: Set<String>,
         grantedPermissions: Set<String>,
         componentAndMetaNames: List<String>
-    ): AppPrivacyReport {
+    ): AppPrivacyReport = evaluateSignalsWithRawScore(
+        packageName = packageName,
+        appName = appName,
+        isSystemApp = isSystemApp,
+        isEnabled = isEnabled,
+        requestedPermissions = requestedPermissions,
+        grantedPermissions = grantedPermissions,
+        componentAndMetaNames = componentAndMetaNames
+    ).second
+
+    /**
+     * Pure-Kotlin evaluation function (also unit-testable on JVM without Android framework mocks).
+     */
+    internal fun evaluateSignalsWithRawScore(
+        packageName: String,
+        appName: String,
+        isSystemApp: Boolean,
+        isEnabled: Boolean,
+        requestedPermissions: Set<String>,
+        grantedPermissions: Set<String>,
+        componentAndMetaNames: List<String>
+    ): Pair<Int, AppPrivacyReport> {
         val trackedData = mutableListOf<TrackedDataAccess>()
-        var score = 0
+        var nonLocationScore = 0
+        var maxLocationScore = 0
 
         for (rule in permissionRules) {
             val isGranted = rule.permission in grantedPermissions
@@ -179,22 +221,31 @@ object AppTrackerScanner {
                         isGranted = isGranted
                     )
                 )
-                score += if (isGranted) rule.weight else (rule.weight / 3)
+                val pts = if (isGranted) rule.weight else (rule.weight / 3)
+                if (rule.permission in locationPermissions) {
+                    maxLocationScore = maxOf(maxLocationScore, pts)
+                } else {
+                    nonLocationScore += pts
+                }
             }
         }
 
         val trackers = linkedSetOf<String>()
         for (name in componentAndMetaNames) {
             val lower = name.lowercase()
-            for ((sig, label) in trackerSignatures) {
-                if (lower.contains(sig)) {
+            for ((regex, label) in compiledTrackerSignatures) {
+                if (regex.containsMatchIn(lower)) {
                     trackers.add(label)
                 }
             }
         }
-        score += trackers.size * 12
 
-        val cappedScore = score.coerceIn(0, 100)
+        val rawScore = if (!isEnabled) {
+            0
+        } else {
+            nonLocationScore + maxLocationScore + (trackers.size * 12)
+        }
+        val cappedScore = rawScore.coerceIn(0, 100)
         val riskLevel = when {
             cappedScore >= 70 -> RiskLevel.CRITICAL
             cappedScore >= 45 -> RiskLevel.HIGH
@@ -202,7 +253,7 @@ object AppTrackerScanner {
             else -> RiskLevel.LOW
         }
 
-        return AppPrivacyReport(
+        return rawScore to AppPrivacyReport(
             packageName = packageName,
             appName = appName,
             isSystemApp = isSystemApp,
@@ -212,5 +263,9 @@ object AppTrackerScanner {
             riskScore = cappedScore,
             riskLevel = riskLevel
         )
+    }
+
+    private fun matchesPackageBoundary(name: String, sig: String): Boolean {
+        return name.startsWith(sig) || name.contains(".$sig") || name.contains("_$sig")
     }
 }

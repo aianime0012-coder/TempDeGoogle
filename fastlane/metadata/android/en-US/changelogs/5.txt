@@ -1,0 +1,3 @@
+- Add "Clear Device Owner (Allow Uninstall)" option to revoke Device Owner and Device Admin status (#10)
+- Add About & Support dialog with GitHub (Source & Issues) and Buy Me a Coffee links
+- Harden VPN FD polling, DNS transaction ID retries, Shizuku service lifecycle, Work Profile safety, and UI state sync
