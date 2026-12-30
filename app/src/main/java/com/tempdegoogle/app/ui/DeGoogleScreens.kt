@@ -410,7 +410,8 @@ fun TempDeGoogleAppScreen(
                     if (vpnState.isRunning) viewModel.stopVpnFirewall()
                     viewModel.notifyRestoreWithShizukuState()
                 },
-                onNavigateTab = { selectedTab = it }
+                onNavigateTab = { selectedTab = it },
+                onOpenUrl = onOpenUrl
             )
 
             1 -> TrackersTab(
@@ -507,7 +508,8 @@ private fun DashboardTab(
     isBusy: Boolean,
     onActivateDeGoogle: () -> Unit,
     onRestoreAll: () -> Unit,
-    onNavigateTab: (Int) -> Unit
+    onNavigateTab: (Int) -> Unit,
+    onOpenUrl: (String) -> Unit
 ) {
     val frozenByUsCount = packages.count { !it.isEnabled && it.frozenByUs }
     val totalDisabledCount = packages.count { !it.isEnabled }
@@ -685,6 +687,44 @@ private fun DashboardTab(
                 },
                 onClick = { onNavigateTab(4) }
             )
+        }
+
+        item {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("About & Support", fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "v${BuildConfig.VERSION_NAME} • MIT",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { onOpenUrl("https://github.com/aianime0012-coder/TempDeGoogle") },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Default.Code, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Text(" GitHub", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        Button(
+                            onClick = { onOpenUrl("https://buymeacoffee.com/aianimecoder") },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Default.LocalCafe, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Text(" Buy Me a Coffee", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            }
         }
     }
 }

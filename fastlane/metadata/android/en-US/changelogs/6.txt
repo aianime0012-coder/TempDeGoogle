@@ -1,0 +1,1 @@
+- Add visible About & Support card (GitHub + Buy Me a Coffee + version) on the Mode tab
